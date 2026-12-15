@@ -79,3 +79,12 @@ goofish serve --host 127.0.0.1 --port 8780 --public-url https://goofish.winstern
 ## 部署拓扑
 
 `外部 Agent / 客户端` → `https://goofish.winstern.uk:2096`（Cloudflare 橙云 + VPS Caddy）→ `frps` (`:7000`) ↔ 本机 WSL `frpc` → `127.0.0.1:8780`（`goofish serve`）。未来迁移到 24h NAS 时，仅需将单二进制和 `frpc` 移至 NAS 并映射同一个远端端口。
+
+## Gemini 网页端 Custom MCP 接入（OAuth 2.1）
+
+服务已实现 MCP Remote Authorization 规范（RFC 9728 / RFC 8414 / RFC 7591 动态客户端注册 + PKCE S256 + Refresh Token 轮换，状态持久化至 `~/.local/share/goofish/oauth_state.json`，同时完全兼容原有静态 Bearer Token）：
+
+- **Connector URL**：`https://goofish.winstern.uk:2096/mcp`
+- **认证方式**：
+  - **动态注册（推荐）**：在 Gemini 网页端 `Connectors → + Custom` 填入上述 URL，点击连接后自动完成 DCR 并跳转 `/oauth/authorize` 页面，输入本机 `~/.local/share/goofish/token.txt` 中的 Token 确认授权即可。
+  - **静态 Client（可选）**：若客户端表单要求手动填写凭证，可使用预置 `client_id = goofish-mcp`、`client_secret = <token.txt>`。

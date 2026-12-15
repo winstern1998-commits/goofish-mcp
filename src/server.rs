@@ -1,12 +1,17 @@
 use crate::mtop::{MtopClient, MtopError, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT};
+use crate::oauth::{self, OAuthStore};
 use crate::qr;
 use crate::resolver;
 use crate::schema::{self, NormalizedItem, NormalizedSearchResponse};
+use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Json};
-use axum::routing::{get, post};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Json, Redirect, Response};
+use axum::routing::{get, options, post};
 use axum::Router;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,14 +23,15 @@ pub struct AppState {
     pub mtop: Arc<MtopClient>,
     pub bearer_token: String,
     pub public_url: String,
+    pub oauth: Arc<OAuthStore>,
 }
 
 fn check_auth(
     headers: &HeaderMap,
     query: Option<&HashMap<String, String>>,
-    expected: &str,
+    state: &AppState,
 ) -> bool {
-    if expected.is_empty() {
+    if state.bearer_token.is_empty() {
         return true;
     }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
@@ -33,14 +39,20 @@ fn check_auth(
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
         {
-            if tok.trim() == expected {
+            let trimmed = tok.trim();
+            if oauth::safe_equal(trimmed, &state.bearer_token)
+                || state.oauth.is_access_token_valid(trimmed)
+            {
                 return true;
             }
         }
     }
     if let Some(q) = query {
         if let Some(tok) = q.get("token") {
-            if tok.trim() == expected {
+            let trimmed = tok.trim();
+            if oauth::safe_equal(trimmed, &state.bearer_token)
+                || state.oauth.is_access_token_valid(trimmed)
+            {
                 return true;
             }
         }
@@ -48,11 +60,52 @@ fn check_auth(
     false
 }
 
-fn unauthorized() -> (StatusCode, Json<Value>) {
-    (
+fn unauthorized_response(state: &AppState) -> Response {
+    let origin = state.public_url.trim_end_matches('/');
+    let challenge = format!(
+        r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource""#,
+        origin
+    );
+    let mut resp = (
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "error": "UNAUTHORIZED", "message": "缺少或无效的 Bearer Token" })),
+        Json(json!({
+            "error": "UNAUTHORIZED",
+            "message": "缺少或无效的 Bearer Token / OAuth Access Token"
+        })),
     )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&challenge) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, val);
+    }
+    resp
+}
+
+async fn cors_middleware(req: axum::http::Request<axum::body::Body>, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Mcp-Session-Id, WWW-Authenticate"),
+    );
+    resp
+}
+
+async fn cors_preflight() -> StatusCode {
+    StatusCode::NO_CONTENT
 }
 
 fn map_mtop_err(e: MtopError) -> (String, String) {
@@ -77,12 +130,308 @@ fn error_http_status(code: &str) -> StatusCode {
     }
 }
 
+fn parse_form_or_json(headers: &HeaderMap, body: &Bytes) -> Result<HashMap<String, String>, String> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ct.contains("application/json") || body.first() == Some(&b'{') {
+        let val: Value =
+            serde_json::from_slice(body).map_err(|e| format!("Invalid JSON body: {}", e))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "JSON body must be an object".to_string())?;
+        let mut map = HashMap::new();
+        for (k, v) in obj {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            map.insert(k.clone(), s);
+        }
+        Ok(map)
+    } else {
+        let mut map = HashMap::new();
+        for (k, v) in url::form_urlencoded::parse(body) {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+        Ok(map)
+    }
+}
+
+fn extract_oauth_client_creds(headers: &HeaderMap, form: &HashMap<String, String>) -> (String, String) {
+    let mut client_id = form.get("client_id").cloned().unwrap_or_default().trim().to_string();
+    let mut client_secret = form
+        .get("client_secret")
+        .cloned()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(b64) = auth.strip_prefix("Basic ") {
+            if let Ok(decoded_bytes) = BASE64_STD.decode(b64.trim()) {
+                if let Ok(decoded) = String::from_utf8(decoded_bytes) {
+                    if let Some((cid, csec)) = decoded.split_once(':') {
+                        if client_id.is_empty() {
+                            client_id = url::form_urlencoded::parse(cid.as_bytes())
+                                .next()
+                                .map(|(k, _)| k.into_owned())
+                                .unwrap_or_else(|| cid.to_string());
+                        }
+                        if client_secret.is_empty() {
+                            client_secret = url::form_urlencoded::parse(csec.as_bytes())
+                                .next()
+                                .map(|(k, _)| k.into_owned())
+                                .unwrap_or_else(|| csec.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (client_id, client_secret)
+}
+
+// ---------------- OAuth 2.1 Handlers ----------------
+
+async fn oauth_protected_resource(State(state): State<AppState>) -> Json<Value> {
+    Json(oauth::build_protected_resource_metadata(&state.public_url))
+}
+
+async fn oauth_authorization_server(State(state): State<AppState>) -> Json<Value> {
+    Json(oauth::build_authorization_server_metadata(&state.public_url))
+}
+
+async fn oauth_register(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    match state.oauth.register_client(&body) {
+        Ok(rec) => (StatusCode::CREATED, Json(serde_json::to_value(rec).unwrap())),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_client_metadata",
+                "error_description": msg
+            })),
+        ),
+    }
+}
+
+async fn oauth_authorize_get(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let response_type = q.get("response_type").map(|s| s.as_str()).unwrap_or("");
+    let client_id = q.get("client_id").map(|s| s.trim()).unwrap_or("");
+    let redirect_uri = q.get("redirect_uri").map(|s| s.trim()).unwrap_or("");
+    let oauth_state = q.get("state").map(|s| s.as_str()).unwrap_or("");
+    let scope = q.get("scope").map(|s| s.as_str()).unwrap_or("mcp:tools");
+    let code_challenge = q.get("code_challenge").map(|s| s.as_str()).unwrap_or("");
+    let code_challenge_method = q
+        .get("code_challenge_method")
+        .map(|s| s.as_str())
+        .unwrap_or("S256");
+    let resource = q.get("resource").map(|s| s.as_str()).unwrap_or("");
+
+    if response_type != "code" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "unsupported_response_type" })),
+        )
+            .into_response();
+    }
+    let Some(client) = state.oauth.get_client(client_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_client",
+                "error_description": format!("Unknown client_id: {}", client_id)
+            })),
+        )
+            .into_response();
+    };
+    if !state.oauth.is_redirect_uri_allowed(&client, redirect_uri) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_redirect_uri" })),
+        )
+            .into_response();
+    }
+
+    let html = oauth::render_authorize_html(
+        &state.public_url,
+        &client.client_name,
+        client_id,
+        redirect_uri,
+        oauth_state,
+        scope,
+        code_challenge,
+        code_challenge_method,
+        resource,
+        None,
+    );
+    (StatusCode::OK, Html(html)).into_response()
+}
+
+async fn oauth_authorize_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = match parse_form_or_json(&headers, &body) {
+        Ok(f) => f,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_request", "error_description": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let client_id = form.get("client_id").map(|s| s.trim()).unwrap_or("");
+    let redirect_uri = form.get("redirect_uri").map(|s| s.trim()).unwrap_or("");
+    let oauth_state = form.get("state").map(|s| s.as_str()).unwrap_or("");
+    let scope = form.get("scope").map(|s| s.as_str()).unwrap_or("mcp:tools");
+    let code_challenge = form.get("code_challenge").map(|s| s.as_str()).unwrap_or("");
+    let code_challenge_method = form
+        .get("code_challenge_method")
+        .map(|s| s.as_str())
+        .unwrap_or("S256");
+    let resource = form.get("resource").map(|s| s.as_str()).unwrap_or("");
+    let decision = form.get("decision").map(|s| s.as_str()).unwrap_or("deny");
+    let admin_secret = form.get("admin_secret").map(|s| s.as_str()).unwrap_or("");
+
+    let Some(client) = state.oauth.get_client(client_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    };
+    if !state.oauth.is_redirect_uri_allowed(&client, redirect_uri) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_request" })),
+        )
+            .into_response();
+    }
+
+    let sep = if redirect_uri.contains('?') { '&' } else { '?' };
+    if decision != "approve" {
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        qs.append_pair("error", "access_denied");
+        if !oauth_state.is_empty() {
+            qs.append_pair("state", oauth_state);
+        }
+        return Redirect::to(&format!("{}{}{}", redirect_uri, sep, qs.finish())).into_response();
+    }
+
+    if !state.oauth.verify_admin_secret(admin_secret) {
+        let html = oauth::render_authorize_html(
+            &state.public_url,
+            &client.client_name,
+            client_id,
+            redirect_uri,
+            oauth_state,
+            scope,
+            code_challenge,
+            code_challenge_method,
+            resource,
+            Some("GOOFISH_TOKEN 不正确，请重新输入 / Invalid Token."),
+        );
+        return (StatusCode::UNAUTHORIZED, Html(html)).into_response();
+    }
+
+    let code = state.oauth.issue_code(
+        client_id,
+        redirect_uri,
+        scope,
+        code_challenge,
+        code_challenge_method,
+        resource,
+    );
+    let mut qs = url::form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("code", &code);
+    if !oauth_state.is_empty() {
+        qs.append_pair("state", oauth_state);
+    }
+    Redirect::to(&format!("{}{}{}", redirect_uri, sep, qs.finish())).into_response()
+}
+
+async fn oauth_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = match parse_form_or_json(&headers, &body) {
+        Ok(f) => f,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid_request", "error_description": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    let grant_type = form.get("grant_type").map(|s| s.trim()).unwrap_or("");
+    let (client_id, client_secret) = extract_oauth_client_creds(&headers, &form);
+
+    let result = match grant_type {
+        "authorization_code" => state.oauth.exchange_code(
+            form.get("code").map(|s| s.trim()).unwrap_or(""),
+            &client_id,
+            &client_secret,
+            form.get("redirect_uri").map(|s| s.trim()).unwrap_or(""),
+            form.get("code_verifier").map(|s| s.trim()).unwrap_or(""),
+        ),
+        "refresh_token" => state.oauth.refresh(
+            form.get("refresh_token").map(|s| s.trim()).unwrap_or(""),
+            &client_id,
+            &client_secret,
+        ),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "unsupported_grant_type" })),
+            )
+                .into_response();
+        }
+    };
+
+    match result {
+        Ok(tokens) => {
+            let mut resp = (StatusCode::OK, Json(serde_json::to_value(tokens).unwrap())).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            resp
+        }
+        Err(err_code) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err_code })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------- Health / REST / Auth ----------------
+
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let snap = state.mtop.cookies().snapshot().await;
     Json(json!({
         "status": "ok",
         "service": "goofish-mcp",
         "version": env!("CARGO_PKG_VERSION"),
+        "oauth2_1": true,
         "has_cookie": state.mtop.cookies().has_login_cookies().await,
         "has_m_h5_tk": state.mtop.cookies().m_h5_tk_token().await.is_some(),
         "updated_at": snap.updated_at,
@@ -189,12 +538,12 @@ async fn api_parse(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ParseRequest>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
     }
     match parse_item_core(&state.mtop, &req.input, req.include_raw).await {
-        Ok(item) => (StatusCode::OK, Json(serde_json::to_value(item).unwrap())),
+        Ok(item) => (StatusCode::OK, Json(serde_json::to_value(item).unwrap())).into_response(),
         Err((code, msg)) => {
             let status = error_http_status(&code);
             let qr_url = format!("{}/auth/qr", state.public_url.trim_end_matches('/'));
@@ -207,6 +556,7 @@ async fn api_parse(
                     "auth_qr_url": if needs_auth { Some(qr_url) } else { None }
                 })),
             )
+                .into_response()
         }
     }
 }
@@ -215,9 +565,9 @@ async fn api_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<SearchRequest>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
     }
     let sort = match SearchSort::parse_str(&req.sort) {
         Ok(s) => s,
@@ -225,7 +575,8 @@ async fn api_search(
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": "INVALID_ARGUMENT", "message": msg })),
-            );
+            )
+                .into_response();
         }
     };
     let query = SearchQuery {
@@ -242,7 +593,7 @@ async fn api_search(
     };
 
     match search_items_core(&state.mtop, &query, req.include_raw).await {
-        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
         Err((code, msg)) => {
             let status = error_http_status(&code);
             let qr_url = format!("{}/auth/qr", state.public_url.trim_end_matches('/'));
@@ -255,6 +606,7 @@ async fn api_search(
                     "auth_qr_url": if needs_auth { Some(qr_url) } else { None }
                 })),
             )
+                .into_response()
         }
     }
 }
@@ -263,9 +615,9 @@ async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, Some(&q), &state) {
+        return unauthorized_response(&state);
     }
     let snap = state.mtop.cookies().snapshot().await;
     let live_ok = state.mtop.check_has_login().await.unwrap_or(false);
@@ -283,6 +635,7 @@ async fn auth_status(
             "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/'))
         })),
     )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -295,9 +648,9 @@ async fn auth_set_cookie(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     Json(req): Json<SetCookieRequest>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, Some(&q), &state) {
+        return unauthorized_response(&state);
     }
     match state.mtop.cookies().replace_from_string(&req.cookie).await {
         Ok(count) => {
@@ -312,11 +665,13 @@ async fn auth_set_cookie(
                     "has_m_h5_tk": state.mtop.cookies().m_h5_tk_token().await.is_some()
                 })),
             )
+                .into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -324,16 +679,17 @@ async fn auth_qr_start(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, Some(&q), &state) {
+        return unauthorized_response(&state);
     }
     match qr::generate_qr(&state.mtop).await {
-        Ok(session) => (StatusCode::OK, Json(serde_json::to_value(session).unwrap())),
+        Ok(session) => (StatusCode::OK, Json(serde_json::to_value(session).unwrap())).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "QR_GENERATE_FAILED", "message": e.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -348,16 +704,17 @@ async fn auth_qr_poll(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     Json(req): Json<QrPollRequest>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, Some(&q), &state) {
+        return unauthorized_response(&state);
     }
     match qr::poll_qr(&state.mtop, &req.t, &req.ck).await {
-        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "QR_POLL_FAILED", "message": e.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -366,7 +723,7 @@ async fn auth_qr_page(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state.bearer_token) {
+    if !check_auth(&headers, Some(&q), &state) {
         return (
             StatusCode::UNAUTHORIZED,
             Html("<h3>401 Unauthorized</h3><p>请在 URL 附上 <code>?token=...</code> 或携带 Bearer Token。</p>".to_string()),
@@ -507,14 +864,14 @@ async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, None, &state.bearer_token) {
-        return unauthorized();
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
     }
 
     // Notifications have no id
     if req.id.is_none() {
-        return (StatusCode::ACCEPTED, Json(json!({})));
+        return (StatusCode::ACCEPTED, Json(json!({}))).into_response();
     }
     let id = req.id.unwrap_or(Value::Null);
 
@@ -797,25 +1154,34 @@ async fn mcp_handler(
             error: Some(e),
         },
     };
-    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()))
+    (StatusCode::OK, Json(serde_json::to_value(resp).unwrap())).into_response()
 }
 
 pub async fn run_server(host: &str, port: u16, state: AppState) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health))
-        .route("/mcp", post(mcp_handler))
-        .route("/api/parse", post(api_parse))
-        .route("/api/search", post(api_search))
+        .route("/.well-known/oauth-protected-resource", get(oauth_protected_resource).options(cors_preflight))
+        .route("/.well-known/oauth-protected-resource/mcp", get(oauth_protected_resource).options(cors_preflight))
+        .route("/.well-known/oauth-authorization-server", get(oauth_authorization_server).options(cors_preflight))
+        .route("/.well-known/openid-configuration", get(oauth_authorization_server).options(cors_preflight))
+        .route("/oauth/register", post(oauth_register).options(cors_preflight))
+        .route("/oauth/authorize", get(oauth_authorize_get).post(oauth_authorize_post).options(cors_preflight))
+        .route("/oauth/token", post(oauth_token).options(cors_preflight))
+        .route("/mcp", post(mcp_handler).options(cors_preflight))
+        .route("/api/parse", post(api_parse).options(cors_preflight))
+        .route("/api/search", post(api_search).options(cors_preflight))
         .route("/auth/status", get(auth_status))
         .route("/auth/cookie", post(auth_set_cookie))
         .route("/auth/qr", get(auth_qr_page))
         .route("/auth/qr/start", post(auth_qr_start))
         .route("/auth/qr/poll", post(auth_qr_poll))
+        .route("/*path", options(cors_preflight))
+        .layer(middleware::from_fn(cors_middleware))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("Goofish MCP & Auth server listening on http://{}", addr);
+    info!("Goofish MCP & OAuth 2.1 server listening on http://{}", addr);
     axum::serve(listener, app).await?;
     Ok(())
 }

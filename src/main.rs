@@ -1,6 +1,7 @@
 mod cookie;
 mod keepalive;
 mod mtop;
+mod oauth;
 mod qr;
 mod resolver;
 mod schema;
@@ -10,6 +11,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use cookie::{default_cookie_path, default_data_dir, CookieStore};
 use mtop::{MtopClient, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT};
+use oauth::OAuthStore;
 use rand::Rng;
 use reqwest::Client;
 use std::fs;
@@ -19,7 +21,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "goofish", version, about = "面向 Agent 的闲鱼商品搜索、分享链接解析 CLI 与 Streamable HTTP MCP 服务")]
+#[command(name = "goofish", version, about = "面向 Agent 的闲鱼商品搜索、分享链接解析 CLI 与 OAuth 2.1 Streamable HTTP MCP 服务")]
 struct Cli {
     /// Cookie JSON 存储路径（默认 ~/.local/share/goofish/cookies.json）
     #[arg(long, env = "GOOFISH_COOKIE_FILE")]
@@ -93,7 +95,7 @@ enum Commands {
         #[command(subcommand)]
         action: AuthCommands,
     },
-    /// 启动 Streamable HTTP MCP + 扫码认证 + 拟人化保活服务
+    /// 启动 Streamable HTTP MCP + OAuth 2.1 + 扫码认证 + 拟人化保活服务
     Serve {
         #[arg(long, default_value = "127.0.0.1", env = "GOOFISH_HOST")]
         host: String,
@@ -102,9 +104,18 @@ enum Commands {
         /// Bearer 鉴权 Token（不传则自动生成并持久化到 ~/.local/share/goofish/token.txt）
         #[arg(long, env = "GOOFISH_TOKEN")]
         token: Option<String>,
-        /// 对外公网访问地址（用于返回扫码登录链接）
+        /// 对外公网访问地址（用于 OAuth 2.1 元数据与扫码登录链接）
         #[arg(long, default_value = "https://goofish.winstern.uk:2096", env = "GOOFISH_PUBLIC_URL")]
         public_url: String,
+        /// OAuth 2.1 状态持久化路径（默认 ~/.local/share/goofish/oauth_state.json）
+        #[arg(long, env = "GOOFISH_OAUTH_STATE_FILE")]
+        oauth_state_file: Option<PathBuf>,
+        /// 可选预置静态 OAuth Client ID（默认 goofish-mcp）
+        #[arg(long, env = "GOOFISH_OAUTH_CLIENT_ID")]
+        oauth_client_id: Option<String>,
+        /// 可选预置静态 OAuth Client Secret（默认复用 Bearer Token）
+        #[arg(long, env = "GOOFISH_OAUTH_CLIENT_SECRET")]
+        oauth_client_secret: Option<String>,
         /// 关闭后台拟人化保活协程
         #[arg(long)]
         no_keepalive: bool,
@@ -348,18 +359,34 @@ async fn main() -> Result<()> {
             port,
             token,
             public_url,
+            oauth_state_file,
+            oauth_client_id,
+            oauth_client_secret,
             no_keepalive,
         } => {
             let bearer_token = load_or_create_token(token)?;
+            let oauth_path = oauth_state_file
+                .unwrap_or_else(|| default_data_dir().join("oauth_state.json"));
+            let oauth_store = Arc::new(OAuthStore::new(
+                bearer_token.clone(),
+                oauth_client_id,
+                oauth_client_secret,
+                Some(oauth_path),
+            ));
             if !no_keepalive {
                 keepalive::spawn_humanized_keepalive(mtop.clone());
             }
             eprintln!("MCP endpoint : {}/mcp", public_url.trim_end_matches('/'));
+            eprintln!(
+                "OAuth meta   : {}/.well-known/oauth-protected-resource",
+                public_url.trim_end_matches('/')
+            );
             eprintln!("Auth QR page : {}/auth/qr", public_url.trim_end_matches('/'));
             let state = server::AppState {
                 mtop,
                 bearer_token,
                 public_url,
+                oauth: oauth_store,
             };
             server::run_server(&host, port, state).await?;
         }
