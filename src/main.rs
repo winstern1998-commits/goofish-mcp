@@ -1,0 +1,271 @@
+mod cookie;
+mod keepalive;
+mod mtop;
+mod qr;
+mod resolver;
+mod schema;
+mod server;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use cookie::{default_cookie_path, default_data_dir, CookieStore};
+use mtop::MtopClient;
+use rand::Rng;
+use reqwest::Client;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(name = "goofish", version, about = "面向 Agent 的闲鱼分享链接解析 CLI 与 Streamable HTTP MCP 服务")]
+struct Cli {
+    /// Cookie JSON 存储路径（默认 ~/.local/share/goofish/cookies.json）
+    #[arg(long, env = "GOOFISH_COOKIE_FILE")]
+    cookie_file: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// 解析闲鱼分享文案、短链、URL 或商品 ID，输出结构化 JSON
+    Parse {
+        /// 闲鱼分享文案、m.tb.cn 短链、goofish.com 链接或纯数字 itemId
+        input: String,
+        /// 附带上游原始 MTOP data JSON
+        #[arg(long)]
+        raw: bool,
+        /// 可选：将商品图片下载到指定目录（默认不下载，仅返回图片 URL）
+        #[arg(long)]
+        download_images: Option<PathBuf>,
+    },
+    /// 输出标准化的 JSON Schema（可直接重定向写入 schemas/item.schema.json）
+    Schema,
+    /// 管理闲鱼登录态与 Cookie
+    Auth {
+        #[command(subcommand)]
+        action: AuthCommands,
+    },
+    /// 启动 Streamable HTTP MCP + 扫码认证 + 拟人化保活服务
+    Serve {
+        #[arg(long, default_value = "127.0.0.1", env = "GOOFISH_HOST")]
+        host: String,
+        #[arg(long, default_value_t = 8780, env = "GOOFISH_PORT")]
+        port: u16,
+        /// Bearer 鉴权 Token（不传则自动生成并持久化到 ~/.local/share/goofish/token.txt）
+        #[arg(long, env = "GOOFISH_TOKEN")]
+        token: Option<String>,
+        /// 对外公网访问地址（用于返回扫码登录链接）
+        #[arg(long, default_value = "https://goofish.winstern.uk:2096", env = "GOOFISH_PUBLIC_URL")]
+        public_url: String,
+        /// 关闭后台拟人化保活协程
+        #[arg(long)]
+        no_keepalive: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommands {
+    /// 在终端展示二维码并等待手机闲鱼 App 扫码登录
+    Qr,
+    /// 直接写入浏览器导出的 Cookie 字符串
+    Set { cookie: String },
+    /// 检查当前 Cookie 与闲鱼在线登录状态
+    Status,
+    /// 手动执行一次保活与 _m_h5_tk 续期
+    Keepalive,
+}
+
+fn load_or_create_token(explicit: Option<String>) -> Result<String> {
+    if let Some(t) = explicit {
+        if !t.trim().is_empty() {
+            return Ok(t.trim().to_string());
+        }
+    }
+    let dir = default_data_dir();
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("token.txt");
+    if path.exists() {
+        let existing = fs::read_to_string(&path)?.trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let mut rng = rand::thread_rng();
+    let bytes: [u8; 24] = rng.gen();
+    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    fs::write(&path, &token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
+async fn download_item_images(
+    client: &Client,
+    item_id: &str,
+    urls: &[schema::ImageInfo],
+    dir: &PathBuf,
+) -> Result<Vec<String>> {
+    fs::create_dir_all(dir)?;
+    let mut saved = Vec::new();
+    for (idx, img) in urls.iter().enumerate() {
+        let ext = img
+            .url
+            .split('?')
+            .next()
+            .and_then(|u| u.rsplit('.').next())
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("jpg");
+        let file_path = dir.join(format!("{}_{:02}.{}", item_id, idx + 1, ext));
+        let resp = client.get(&img.url).send().await?;
+        let bytes = resp.bytes().await?;
+        fs::write(&file_path, &bytes)?;
+        saved.push(file_path.to_string_lossy().to_string());
+    }
+    Ok(saved)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    let cookie_path = cli.cookie_file.unwrap_or_else(default_cookie_path);
+    let store = Arc::new(CookieStore::load(cookie_path)?);
+    let http = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()
+        .context("初始化 HTTP 客户端失败")?;
+    let mtop = Arc::new(MtopClient::new(http, store));
+
+    match cli.command {
+        Commands::Schema => {
+            println!("{}", serde_json::to_string_pretty(&schema::json_schema_value())?);
+        }
+        Commands::Parse {
+            input,
+            raw,
+            download_images,
+        } => {
+            match server::parse_item_core(&mtop, &input, raw).await {
+                Ok(mut item) => {
+                    if let Some(dir) = download_images {
+                        let paths =
+                            download_item_images(mtop.http(), &item.item_id, &item.images, &dir)
+                                .await?;
+                        item.downloaded_images = Some(paths);
+                    }
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                }
+                Err((code, msg)) => {
+                    let err_json = serde_json::json!({
+                        "error": code,
+                        "message": msg,
+                    });
+                    eprintln!("{}", serde_json::to_string_pretty(&err_json)?);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Auth { action } => match action {
+            AuthCommands::Set { cookie } => {
+                let count = mtop.cookies().replace_from_string(&cookie).await?;
+                let _ = mtop.refresh_mtop_token().await;
+                let ok = mtop.check_has_login().await.unwrap_or(false);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "cookie_file": mtop.cookies().path(),
+                        "cookie_count": count,
+                        "logged_in": ok,
+                        "has_m_h5_tk": mtop.cookies().m_h5_tk_token().await.is_some()
+                    }))?
+                );
+            }
+            AuthCommands::Status => {
+                let snap = mtop.cookies().snapshot().await;
+                let ok = mtop.check_has_login().await.unwrap_or(false);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "cookie_file": mtop.cookies().path(),
+                        "logged_in": ok,
+                        "cookie_count": snap.cookies.len(),
+                        "has_m_h5_tk": mtop.cookies().m_h5_tk_token().await.is_some(),
+                        "updated_at": snap.updated_at,
+                        "last_active_at": snap.last_active_at,
+                        "last_keepalive_at": snap.last_keepalive_at,
+                        "last_keepalive_ok": snap.last_keepalive_ok,
+                        "last_error": snap.last_error
+                    }))?
+                );
+            }
+            AuthCommands::Keepalive => match keepalive::run_once(&mtop).await {
+                Ok(()) => println!(r#"{{"ok": true, "message": "保活成功，Cookie 与 _m_h5_tk 已更新"}}"#),
+                Err(e) => {
+                    eprintln!("{}", serde_json::json!({"ok": false, "error": e}));
+                    std::process::exit(1);
+                }
+            },
+            AuthCommands::Qr => {
+                let session = qr::generate_qr(&mtop).await?;
+                let ascii = qr::render_qr_terminal(&session.code_content)?;
+                println!("{}\n请打开手机闲鱼 App 扫描上方二维码...", ascii);
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let res = qr::poll_qr(&mtop, &session.t, &session.ck).await?;
+                    eprintln!("[{}] {}", res.status, res.message);
+                    if res.logged_in {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "cookie_file": mtop.cookies().path(),
+                                "has_m_h5_tk": mtop.cookies().m_h5_tk_token().await.is_some()
+                            }))?
+                        );
+                        break;
+                    }
+                    if res.status == "EXPIRED" || res.status == "CANCELED" {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
+        Commands::Serve {
+            host,
+            port,
+            token,
+            public_url,
+            no_keepalive,
+        } => {
+            let bearer_token = load_or_create_token(token)?;
+            if !no_keepalive {
+                keepalive::spawn_humanized_keepalive(mtop.clone());
+            }
+            eprintln!("MCP endpoint : {}/mcp", public_url.trim_end_matches('/'));
+            eprintln!("Auth QR page : {}/auth/qr?token={}", public_url.trim_end_matches('/'), bearer_token);
+            let state = server::AppState {
+                mtop,
+                bearer_token,
+                public_url,
+            };
+            server::run_server(&host, port, state).await?;
+        }
+    }
+
+    Ok(())
+}

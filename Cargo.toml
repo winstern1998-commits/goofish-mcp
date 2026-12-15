@@ -1,0 +1,25 @@
+[package]
+name = "goofish"
+version = "0.1.0"
+edition = "2021"
+description = "Agent-oriented Xianyu (Goofish) share-link parser, CLI, Skill, and Streamable HTTP MCP server"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.7"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+md-5 = "0.10"
+qrcode = "0.14"
+rand = "0.8"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
+schemars = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"

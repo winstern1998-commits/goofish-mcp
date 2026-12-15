@@ -1,0 +1,20 @@
+# Reference repos (cloned separately)
+/reference/
+
+# Rust build artifacts
+/target/
+
+# Local runtime state, secrets, logs
+*.log
+*.tmp
+cookies.json
+token.txt
+frpc-*.toml
+.env
+.env.*
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

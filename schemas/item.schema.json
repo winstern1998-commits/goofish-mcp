@@ -1,0 +1,480 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AppraiseInfo": {
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "promises": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "promises"
+      ],
+      "type": "object"
+    },
+    "EngagementInfo": {
+      "properties": {
+        "browse_count": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "collect_count": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "want_count": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ImageInfo": {
+      "properties": {
+        "height": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "is_major": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "width": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "is_major",
+        "url"
+      ],
+      "type": "object"
+    },
+    "PriceInfo": {
+      "properties": {
+        "currency": {
+          "description": "Currency code, always CNY for Xianyu.",
+          "type": "string"
+        },
+        "current": {
+          "description": "Current listed price string (yuan), e.g. \"299.00\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max": {
+          "description": "Maximum price string across SKUs if multi-SKU.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min": {
+          "description": "Minimum price string across SKUs if multi-SKU.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "original": {
+          "description": "Original price string (yuan) if provided.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quantity": {
+          "description": "Available quantity.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "skus": {
+          "description": "Multi-specification SKU list (empty for single-item listings).",
+          "items": {
+            "$ref": "#/definitions/SkuInfo"
+          },
+          "type": "array"
+        },
+        "sold_count": {
+          "description": "Sold count if present.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "transport_fee": {
+          "description": "Shipping / transport fee string (yuan), e.g. \"0.00\" means free shipping.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "currency",
+        "skus"
+      ],
+      "type": "object"
+    },
+    "SellerInfo": {
+      "properties": {
+        "city": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credit_tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_sold_count": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "identity_tags": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "item_count": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_visit_time": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nick": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "portrait_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "publish_city": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_interval": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_ratio_24h": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seller_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signature": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unique_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_reg_days": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "zhima_auth": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "zhima_level": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "identity_tags"
+      ],
+      "type": "object"
+    },
+    "SkuInfo": {
+      "properties": {
+        "attributes": {
+          "additionalProperties": true,
+          "description": "Key-value specification attributes, e.g. {\"颜色\": \"黑色\", \"容量\": \"256G\"}.",
+          "type": "object"
+        },
+        "available": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Concatenated human-readable label for this SKU.",
+          "type": "string"
+        },
+        "price": {
+          "description": "Price in yuan formatted as decimal string (converted from priceInCent).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "price_in_cent": {
+          "description": "Exact price in fen (cents).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quantity": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sku_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "attributes",
+        "label",
+        "sku_id"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Normalized Xianyu (Goofish) item payload returned to Agents and CLI callers.",
+  "properties": {
+    "appraise": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/AppraiseInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional Xianyu inspection service (\"验货宝\") metadata."
+    },
+    "canonical_url": {
+      "description": "Canonical web URL for this item.",
+      "type": "string"
+    },
+    "category_id": {
+      "description": "Category ID and name if available.",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "category_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "created_at_ms": {
+      "description": "Publish timestamp in milliseconds since Unix epoch.",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "created_date": {
+      "description": "Publish date string (e.g. YYYY-MM-DD) if provided.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "description": {
+      "description": "Plain-text item description written by the seller.",
+      "type": "string"
+    },
+    "downloaded_images": {
+      "description": "Optional local paths when --download-images is requested.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "engagement": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/EngagementInfo"
+        }
+      ],
+      "description": "Engagement counters (views, wants, favorites)."
+    },
+    "fetched_at": {
+      "description": "UTC timestamp (RFC3339) when this item was fetched.",
+      "type": "string"
+    },
+    "images": {
+      "description": "Full-resolution image URLs (no base64).",
+      "items": {
+        "$ref": "#/definitions/ImageInfo"
+      },
+      "type": "array"
+    },
+    "item_id": {
+      "description": "Numeric Xianyu item ID.",
+      "type": "string"
+    },
+    "item_status": {
+      "description": "Numeric upstream item status code (e.g. 0 = on sale, 1 = sold/off-shelf; upstream may vary).",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "item_status_text": {
+      "description": "Human-readable item status string if provided by upstream.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "labels": {
+      "description": "Condition / brand / service labels extracted from itemLabelExtList and cpvLabels.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "price": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/PriceInfo"
+        }
+      ],
+      "description": "Pricing, shipping fee, inventory, and multi-SKU breakdown."
+    },
+    "raw": {
+      "description": "Optional raw upstream `data` JSON (included only when raw=true)."
+    },
+    "seller": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SellerInfo"
+        }
+      ],
+      "description": "Seller profile, activity, and credit indicators."
+    },
+    "source_input": {
+      "description": "Original input text or URL supplied by the caller.",
+      "type": "string"
+    },
+    "title": {
+      "description": "Item title (falls back to share text title if upstream omits it).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "canonical_url",
+    "description",
+    "engagement",
+    "fetched_at",
+    "images",
+    "item_id",
+    "labels",
+    "price",
+    "seller",
+    "source_input",
+    "title"
+  ],
+  "title": "NormalizedItem",
+  "type": "object"
+}
