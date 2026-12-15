@@ -1,0 +1,147 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "SearchCandidate": {
+      "description": "Lightweight candidate item returned by Xianyu PC search (`search_xianyu_items` / `goofish search`).",
+      "properties": {
+        "area": {
+          "description": "Seller city or area string (e.g. \"浙江 杭州\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "item_id": {
+          "description": "Numeric Xianyu item ID (can be passed directly to `parse_xianyu_item` / `goofish parse`).",
+          "type": "string"
+        },
+        "item_url": {
+          "description": "Canonical Xianyu web URL (`https://www.goofish.com/item?id=<item_id>`).",
+          "type": "string"
+        },
+        "main_image_url": {
+          "description": "Full-resolution main image URL (no base64).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "price": {
+          "description": "Listed price string in CNY yuan (e.g. \"299\" or \"299.00\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seller_nick": {
+          "description": "Seller nickname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seller_tags": {
+          "description": "Concise seller / listing tags (e.g. \"芝麻信用极好\", \"包邮\", \"个人闲置\").",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "description": "Listing title.",
+          "type": "string"
+        },
+        "want_count": {
+          "description": "Number of users who marked \"想要\" (parsed integer when available).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item_id",
+        "item_url",
+        "seller_tags",
+        "title"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Normalized search response returned to Agents and CLI callers.",
+  "properties": {
+    "fetched_at": {
+      "description": "UTC timestamp (RFC3339) when this search was executed.",
+      "type": "string"
+    },
+    "has_next_page": {
+      "description": "Whether upstream indicates additional pages exist.",
+      "type": "boolean"
+    },
+    "items": {
+      "description": "Lightweight deduplicated candidate items.",
+      "items": {
+        "$ref": "#/definitions/SearchCandidate"
+      },
+      "type": "array"
+    },
+    "limit": {
+      "description": "Effective limit applied (capped at 30).",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "max_price": {
+      "description": "Optional maximum price filter (CNY).",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "min_price": {
+      "description": "Optional minimum price filter (CNY).",
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "page": {
+      "description": "Requested page number (1-indexed).",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "query": {
+      "description": "Search keyword.",
+      "type": "string"
+    },
+    "raw": {
+      "description": "Optional raw upstream `data` JSON (included only when raw=true)."
+    },
+    "sort": {
+      "description": "Sort mode used (`default`, `latest`, `price_asc`, `price_desc`, `credit_desc`).",
+      "type": "string"
+    },
+    "total_returned": {
+      "description": "Number of candidate items returned in `items`.",
+      "format": "uint",
+      "minimum": 0.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "fetched_at",
+    "has_next_page",
+    "items",
+    "limit",
+    "page",
+    "query",
+    "sort",
+    "total_returned"
+  ],
+  "title": "NormalizedSearchResponse",
+  "type": "object"
+}

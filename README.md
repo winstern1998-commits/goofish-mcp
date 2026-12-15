@@ -1,22 +1,48 @@
 # Goofish Agent Tool (Rust)
 
-面向 Agent 的闲鱼（Goofish）商品分享短链解析工具，单二进制同时提供 **CLI / Skill** 与 **Streamable HTTP MCP Server**，内置两层 Cookie 持久化、扫码登录 Web 页以及拟人化后台保活调度。
+面向 Agent 的闲鱼（Goofish）商品搜索与分享短链解析工具，单二进制同时提供 **CLI / Skill** 与 **Streamable HTTP MCP Server**，内置两层 Cookie 持久化、全局防风控串行限速门控、扫码登录 Web 页以及拟人化后台保活调度。
 
 ## 核心能力
 
-- **全格式输入解析**：直接丢入整段闲鱼分享口令（含 `m.tb.cn` JS 跳转短链）、`goofish.com` 商品链接或纯数字 `itemId`，自动提取 `itemId` 并拉取 `mtop.taobao.idle.pc.detail`。
+- **轻量关键词搜索**：封装 PC 端 `mtop.taobao.idlemtopsearch.pc.search`，支持分页（不做自动无限翻页）、条数硬上限（默认 20 / 上限 30）、多维排序（综合 / 最新 / 价格升序 / 价格降序 / 信用降序）、价格区间及个人闲置/包邮/发布天数/验货宝等快速筛选，自动过滤广告与重复卡片并输出精简候选结构。
+- **全格式详情解析**：直接丢入整段闲鱼分享口令（含 `m.tb.cn` JS 跳转短链）、`goofish.com` 商品链接或纯数字 `itemId`，自动提取 `itemId` 并拉取 `mtop.taobao.idle.pc.detail`。
 - **双形态接入**：
-  - **CLI + `SKILL.md`**：`goofish parse "<分享文本>"` 输出标准化 JSON。
-  - **Streamable HTTP MCP**：`POST /mcp` 暴露 `parse_xianyu_item` 与 `goofish_auth_status`。
-- **图片轻量返回**：默认只返回高清 CDN 图片 URL 列表（含主图标记与宽高），避免 base64 撑爆上下文；CLI 可按需加 `--download-images <dir>`。
+  - **CLI + `SKILL.md`**：`goofish search "<关键词>"`、`goofish parse "<分享文本或itemId>"` 输出标准化 JSON。
+  - **Streamable HTTP MCP & REST**：`POST /mcp` 暴露 `search_xianyu_items`、`parse_xianyu_item`、`goofish_auth_status`；REST 同步提供 `POST /api/search` 与 `POST /api/parse`（均受 Bearer Token 鉴权）。
+- **服务端防并发风控护栏**：
+  - **全局异步串行限速门控**：`MtopClient` 内部通过异步互斥锁将所有 MTOP 请求严格串行化，两次请求间强制插入 **1.5–3.0 秒随机抖动间隔**，防止外部 Agent 并发轰炸详情接口。
+  - **风控立即熔断**：识别 `RGV587_ERROR`、滑块/人机验证页、HTTP 403/429 及上游限流码，命中即刻熔断并返回结构化错误 `CAPTCHA_REQUIRED` / `RATE_LIMITED`，禁止死循环重试。
 - **两层 Cookie 自动续期 + 拟人化保活**：
   - `_m_h5_tk` 过期自动静默刷新并重试一次；
   - 后台按 `Asia/Shanghai` 作息（深夜 `00:30–07:30` 静默，日间早/午/晚随机 1–3 次，若 2.5 小时内已有真实查询则自动跳过）执行 `hasLogin.do` + `loginuser.get` 保活；
   - 失效时提供 `/auth/qr` 扫码页（以及滑块兜底的手动 Cookie 粘贴）。
 
+## 推荐两段式选品工作流
+
+1. **拉取候选（1–2 页）**：调用 `search_xianyu_items`（或 `goofish search`）获取精简候选列表（`item_id`、`title`、`price`、`area`、`want_count`、`seller_nick`、`seller_tags`、`main_image_url`、`item_url`）。
+2. **规则初筛（5–8 个）**：剔除引流/回收/求购/定金帖和明显批量商家号，保留 5–8 个高价值候选。
+3. **逐一精读详情**：仅对初筛候选逐一调用 `parse_xianyu_item`（或 `goofish parse`）获取完整描述、多规格 SKU、卖家画像与高清图 URL。
+4. **综合输出**：输出排序推荐、成色/价格对比与避坑提示。
+
 ## 常用输出字段速查（仅供参考）
 
-> **注意**：闲鱼上游 MTOP 非官方接口的返回结构不固定，部分字段会因商品类型、卖家设置或平台改版而缺失或变化。以下为清洗后的核心字段概览，完整机器可读定义以 `schemas/item.schema.json`（或 `goofish schema`）为准，排错时可加 `--raw` 查看原包。
+> **注意**：闲鱼上游 MTOP 非官方接口的返回结构不固定，完整机器可读定义以 `schemas/item.schema.json`（`goofish schema`）与 `schemas/search.schema.json`（`goofish schema --kind search`）为准，排错时可加 `--raw` 查看原包。
+
+### 搜索候选字段（`search_xianyu_items` / `goofish search`）
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `item_id` | 商品数字 ID（可直接传给 `parse_xianyu_item`） |
+| `title` | 商品标题 |
+| `price` | 标价（人民币元） |
+| `area` | 卖家地区 |
+| `want_count` | 想要人数（整数） |
+| `seller_nick` | 卖家昵称 |
+| `seller_tags` | 卖家/商品关键标签（如芝麻信用、包邮、个人闲置等） |
+| `main_image_url` | 主图 URL（无 base64） |
+| `item_url` | 规范商品链接 `https://www.goofish.com/item?id=<item_id>` |
+
+### 商品详情字段（`parse_xianyu_item` / `goofish parse`）
 
 | 分类 | 核心字段 | 说明 |
 | :--- | :--- | :--- |
@@ -29,17 +55,25 @@
 ## 快速开始
 
 ```bash
-# 1. 编译（target-dir 已配置到 WSL 原生 ext4 缓存目录）
+# 1. 运行测试与编译（target-dir 已配置到 WSL 原生 ext4 缓存目录）
+cargo test
 cargo build --release
 
 # 2. 终端扫码登录（或启动服务后打开 /auth/qr 页面扫码）
-/home/lee/.cache/cargo-target/goofish/release/goofish auth qr
+goofish auth qr
 
-# 3. 解析商品分享口令
-/home/lee/.cache/cargo-target/goofish/release/goofish parse "【闲鱼】https://m.tb.cn/h.jF5FZ7Q?tk=FB436NdUwZx MF287 「快来捡漏【N100处理器itx主板】」"
+# 3. 搜索候选商品
+goofish search "N100 ITX" --limit 5 --sort price_asc --min-price 200 --max-price 800
 
-# 4. 启动 MCP + 扫码认证 + 拟人化保活服务
-/home/lee/.cache/cargo-target/goofish/release/goofish serve --host 127.0.0.1 --port 8780 --public-url https://goofish.winstern.uk:2096
+# 4. 解析商品详情（支持 itemId、分享口令或短链）
+goofish parse "<itemId 或 闲鱼分享口令>"
+
+# 5. 导出 JSON Schema
+goofish schema > schemas/item.schema.json
+goofish schema --kind search > schemas/search.schema.json
+
+# 6. 启动 MCP + 扫码认证 + 拟人化保活服务
+goofish serve --host 127.0.0.1 --port 8780 --public-url https://goofish.winstern.uk:2096
 ```
 
 ## 部署拓扑

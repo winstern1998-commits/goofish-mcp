@@ -7,9 +7,9 @@ mod schema;
 mod server;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use cookie::{default_cookie_path, default_data_dir, CookieStore};
-use mtop::MtopClient;
+use mtop::{MtopClient, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT};
 use rand::Rng;
 use reqwest::Client;
 use std::fs;
@@ -19,7 +19,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "goofish", version, about = "面向 Agent 的闲鱼分享链接解析 CLI 与 Streamable HTTP MCP 服务")]
+#[command(name = "goofish", version, about = "面向 Agent 的闲鱼商品搜索、分享链接解析 CLI 与 Streamable HTTP MCP 服务")]
 struct Cli {
     /// Cookie JSON 存储路径（默认 ~/.local/share/goofish/cookies.json）
     #[arg(long, env = "GOOFISH_COOKIE_FILE")]
@@ -29,8 +29,49 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum SchemaKind {
+    Item,
+    Search,
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// 搜索闲鱼商品，返回精简候选列表（单次硬上限 30 条，不做自动无限翻页）
+    Search {
+        /// 搜索关键词
+        query: String,
+        /// 页码（默认 1）
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// 返回条数（默认 20，硬上限 30）
+        #[arg(long, default_value_t = SEARCH_LIMIT_DEFAULT)]
+        limit: u32,
+        /// 排序方式：default(综合) | latest(最新) | price_asc(价格升序) | price_desc(价格降序) | credit_desc(信用降序)
+        #[arg(long, default_value = "default")]
+        sort: String,
+        /// 最低价格（元）
+        #[arg(long)]
+        min_price: Option<f64>,
+        /// 最高价格（元）
+        #[arg(long)]
+        max_price: Option<f64>,
+        /// 仅看个人闲置（透传 filterPersonal）
+        #[arg(long)]
+        personal_only: bool,
+        /// 仅看包邮（透传 filterFreePostage）
+        #[arg(long)]
+        free_shipping: bool,
+        /// 发布天数筛选（可选: 1, 3, 7, 14）
+        #[arg(long)]
+        publish_days: Option<u8>,
+        /// 额外快速筛选标签透传（可多次传入，如 filterAppraise, filterNew）
+        #[arg(long = "quick-filter")]
+        quick_filters: Vec<String>,
+        /// 附带上游原始 MTOP data JSON
+        #[arg(long)]
+        raw: bool,
+    },
     /// 解析闲鱼分享文案、短链、URL 或商品 ID，输出结构化 JSON
     Parse {
         /// 闲鱼分享文案、m.tb.cn 短链、goofish.com 链接或纯数字 itemId
@@ -42,8 +83,11 @@ enum Commands {
         #[arg(long)]
         download_images: Option<PathBuf>,
     },
-    /// 输出标准化的 JSON Schema（可直接重定向写入 schemas/item.schema.json）
-    Schema,
+    /// 输出标准化的 JSON Schema（默认 item，可指定 --kind search）
+    Schema {
+        #[arg(long, value_enum, default_value_t = SchemaKind::Item)]
+        kind: SchemaKind,
+    },
     /// 管理闲鱼登录态与 Cookie
     Auth {
         #[command(subcommand)]
@@ -151,23 +195,52 @@ async fn main() -> Result<()> {
     let mtop = Arc::new(MtopClient::new(http, store));
 
     match cli.command {
-        Commands::Schema => {
-            println!("{}", serde_json::to_string_pretty(&schema::json_schema_value())?);
+        Commands::Schema { kind } => {
+            let val = match kind {
+                SchemaKind::Item => schema::json_schema_value(),
+                SchemaKind::Search => schema::search_json_schema_value(),
+            };
+            println!("{}", serde_json::to_string_pretty(&val)?);
         }
-        Commands::Parse {
-            input,
+        Commands::Search {
+            query,
+            page,
+            limit,
+            sort,
+            min_price,
+            max_price,
+            personal_only,
+            free_shipping,
+            publish_days,
+            quick_filters,
             raw,
-            download_images,
         } => {
-            match server::parse_item_core(&mtop, &input, raw).await {
-                Ok(mut item) => {
-                    if let Some(dir) = download_images {
-                        let paths =
-                            download_item_images(mtop.http(), &item.item_id, &item.images, &dir)
-                                .await?;
-                        item.downloaded_images = Some(paths);
-                    }
-                    println!("{}", serde_json::to_string_pretty(&item)?);
+            let parsed_sort = match SearchSort::parse_str(&sort) {
+                Ok(s) => s,
+                Err(msg) => {
+                    let err_json = serde_json::json!({
+                        "error": "INVALID_ARGUMENT",
+                        "message": msg,
+                    });
+                    eprintln!("{}", serde_json::to_string_pretty(&err_json)?);
+                    std::process::exit(1);
+                }
+            };
+            let q = SearchQuery {
+                query,
+                page,
+                limit,
+                sort: parsed_sort,
+                min_price,
+                max_price,
+                personal_only,
+                free_shipping,
+                publish_days,
+                quick_filters,
+            };
+            match server::search_items_core(&mtop, &q, raw).await {
+                Ok(res) => {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 Err((code, msg)) => {
                     let err_json = serde_json::json!({
@@ -179,6 +252,29 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Parse {
+            input,
+            raw,
+            download_images,
+        } => match server::parse_item_core(&mtop, &input, raw).await {
+            Ok(mut item) => {
+                if let Some(dir) = download_images {
+                    let paths =
+                        download_item_images(mtop.http(), &item.item_id, &item.images, &dir)
+                            .await?;
+                    item.downloaded_images = Some(paths);
+                }
+                println!("{}", serde_json::to_string_pretty(&item)?);
+            }
+            Err((code, msg)) => {
+                let err_json = serde_json::json!({
+                    "error": code,
+                    "message": msg,
+                });
+                eprintln!("{}", serde_json::to_string_pretty(&err_json)?);
+                std::process::exit(1);
+            }
+        },
         Commands::Auth { action } => match action {
             AuthCommands::Set { cookie } => {
                 let count = mtop.cookies().replace_from_string(&cookie).await?;
@@ -214,7 +310,9 @@ async fn main() -> Result<()> {
                 );
             }
             AuthCommands::Keepalive => match keepalive::run_once(&mtop).await {
-                Ok(()) => println!(r#"{{"ok": true, "message": "保活成功，Cookie 与 _m_h5_tk 已更新"}}"#),
+                Ok(()) => println!(
+                    r#"{{"ok": true, "message": "保活成功，Cookie 与 _m_h5_tk 已更新"}}"#
+                ),
                 Err(e) => {
                     eprintln!("{}", serde_json::json!({"ok": false, "error": e}));
                     std::process::exit(1);
@@ -257,7 +355,7 @@ async fn main() -> Result<()> {
                 keepalive::spawn_humanized_keepalive(mtop.clone());
             }
             eprintln!("MCP endpoint : {}/mcp", public_url.trim_end_matches('/'));
-            eprintln!("Auth QR page : {}/auth/qr?token={}", public_url.trim_end_matches('/'), bearer_token);
+            eprintln!("Auth QR page : {}/auth/qr", public_url.trim_end_matches('/'));
             let state = server::AppState {
                 mtop,
                 bearer_token,

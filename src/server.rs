@@ -1,7 +1,7 @@
-use crate::mtop::{MtopClient, MtopError};
+use crate::mtop::{MtopClient, MtopError, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT};
 use crate::qr;
 use crate::resolver;
-use crate::schema::{self, NormalizedItem};
+use crate::schema::{self, NormalizedItem, NormalizedSearchResponse};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Json};
@@ -29,7 +29,10 @@ fn check_auth(
         return true;
     }
     if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
             if tok.trim() == expected {
                 return true;
             }
@@ -50,6 +53,28 @@ fn unauthorized() -> (StatusCode, Json<Value>) {
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "UNAUTHORIZED", "message": "缺少或无效的 Bearer Token" })),
     )
+}
+
+fn map_mtop_err(e: MtopError) -> (String, String) {
+    let code = e.code().to_string();
+    let msg = match e {
+        MtopError::AuthRequired(m)
+        | MtopError::CaptchaRequired(m)
+        | MtopError::RateLimited(m)
+        | MtopError::Upstream(m)
+        | MtopError::Network(m) => m,
+    };
+    (code, msg)
+}
+
+fn error_http_status(code: &str) -> StatusCode {
+    match code {
+        "INVALID_ARGUMENT" => StatusCode::BAD_REQUEST,
+        "AUTH_REQUIRED" => StatusCode::UNAUTHORIZED,
+        "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
+        "CAPTCHA_REQUIRED" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_GATEWAY,
+    }
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -74,6 +99,39 @@ struct ParseRequest {
     include_raw: bool,
 }
 
+#[derive(Deserialize)]
+struct SearchRequest {
+    query: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    sort: String,
+    #[serde(default)]
+    min_price: Option<f64>,
+    #[serde(default)]
+    max_price: Option<f64>,
+    #[serde(default)]
+    personal_only: bool,
+    #[serde(default)]
+    free_shipping: bool,
+    #[serde(default)]
+    publish_days: Option<u8>,
+    #[serde(default)]
+    quick_filters: Vec<String>,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+fn default_page() -> u32 {
+    1
+}
+
+fn default_limit() -> u32 {
+    SEARCH_LIMIT_DEFAULT
+}
+
 pub async fn parse_item_core(
     mtop: &MtopClient,
     input: &str,
@@ -86,12 +144,7 @@ pub async fn parse_item_core(
     let raw = mtop
         .get_item_detail(&resolved.item_id)
         .await
-        .map_err(|e| match e {
-            MtopError::AuthRequired(m) => ("AUTH_REQUIRED".to_string(), m),
-            MtopError::RiskControl(m) => ("RISK_CONTROL".to_string(), m),
-            MtopError::Upstream(m) => ("UPSTREAM_ERROR".to_string(), m),
-            MtopError::Network(m) => ("NETWORK_ERROR".to_string(), m),
-        })?;
+        .map_err(map_mtop_err)?;
 
     Ok(schema::normalize_detail(
         &resolved.item_id,
@@ -101,6 +154,35 @@ pub async fn parse_item_core(
         &raw,
         include_raw,
     ))
+}
+
+pub async fn search_items_core(
+    mtop: &MtopClient,
+    query: &SearchQuery,
+    include_raw: bool,
+) -> Result<NormalizedSearchResponse, (String, String)> {
+    if query.query.trim().is_empty() {
+        return Err(("INVALID_ARGUMENT".to_string(), "query 关键词不能为空".to_string()));
+    }
+    if let (Some(lo), Some(hi)) = (query.min_price, query.max_price) {
+        if lo > hi {
+            return Err((
+                "INVALID_ARGUMENT".to_string(),
+                format!("min_price ({}) 不能大于 max_price ({})", lo, hi),
+            ));
+        }
+    }
+    if let Some(days) = query.publish_days {
+        if !matches!(days, 1 | 3 | 7 | 14) {
+            return Err((
+                "INVALID_ARGUMENT".to_string(),
+                format!("publish_days 仅支持 1, 3, 7, 14（当前值: {}）", days),
+            ));
+        }
+    }
+
+    let raw = mtop.search_items(query).await.map_err(map_mtop_err)?;
+    Ok(schema::normalize_search_results(query, &raw, include_raw))
 }
 
 async fn api_parse(
@@ -114,18 +196,63 @@ async fn api_parse(
     match parse_item_core(&state.mtop, &req.input, req.include_raw).await {
         Ok(item) => (StatusCode::OK, Json(serde_json::to_value(item).unwrap())),
         Err((code, msg)) => {
-            let status = if code == "AUTH_REQUIRED" {
-                StatusCode::UNAUTHORIZED
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            let qr_url = format!("{}/auth/qr?token={}", state.public_url.trim_end_matches('/'), state.bearer_token);
+            let status = error_http_status(&code);
+            let qr_url = format!("{}/auth/qr", state.public_url.trim_end_matches('/'));
+            let needs_auth = code == "AUTH_REQUIRED" || code == "CAPTCHA_REQUIRED";
             (
                 status,
                 Json(json!({
                     "error": code,
                     "message": msg,
-                    "auth_qr_url": if code == "AUTH_REQUIRED" || code == "RISK_CONTROL" { Some(qr_url) } else { None }
+                    "auth_qr_url": if needs_auth { Some(qr_url) } else { None }
+                })),
+            )
+        }
+    }
+}
+
+async fn api_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SearchRequest>,
+) -> impl IntoResponse {
+    if !check_auth(&headers, None, &state.bearer_token) {
+        return unauthorized();
+    }
+    let sort = match SearchSort::parse_str(&req.sort) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "INVALID_ARGUMENT", "message": msg })),
+            );
+        }
+    };
+    let query = SearchQuery {
+        query: req.query,
+        page: req.page,
+        limit: req.limit,
+        sort,
+        min_price: req.min_price,
+        max_price: req.max_price,
+        personal_only: req.personal_only,
+        free_shipping: req.free_shipping,
+        publish_days: req.publish_days,
+        quick_filters: req.quick_filters,
+    };
+
+    match search_items_core(&state.mtop, &query, req.include_raw).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err((code, msg)) => {
+            let status = error_http_status(&code);
+            let qr_url = format!("{}/auth/qr", state.public_url.trim_end_matches('/'));
+            let needs_auth = code == "AUTH_REQUIRED" || code == "CAPTCHA_REQUIRED";
+            (
+                status,
+                Json(json!({
+                    "error": code,
+                    "message": msg,
+                    "auth_qr_url": if needs_auth { Some(qr_url) } else { None }
                 })),
             )
         }
@@ -354,6 +481,28 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
+fn format_mcp_tool_error(code: &str, msg: &str, public_url: &str) -> Value {
+    let hint = match code {
+        "AUTH_REQUIRED" | "CAPTCHA_REQUIRED" => format!(
+            "\n请不要循环重试，请打开扫码/Cookie 更新页面处理后重试: {}/auth/qr",
+            public_url.trim_end_matches('/')
+        ),
+        "RATE_LIMITED" => "\n已触发闲鱼限流熔断，请暂停请求并稍后再试。".to_string(),
+        _ => String::new(),
+    };
+    json!({
+        "content": [{
+            "type": "text",
+            "text": format!("[{}] {}{}", code, msg, hint)
+        }],
+        "structuredContent": {
+            "error": code,
+            "message": msg
+        },
+        "isError": true
+    })
+}
+
 async fn mcp_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -382,9 +531,79 @@ async fn mcp_handler(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let output_schema = schema::json_schema_value();
+            let item_output_schema = schema::json_schema_value();
+            let search_output_schema = schema::search_json_schema_value();
             Ok(json!({
                 "tools": [
+                    {
+                        "name": "search_xianyu_items",
+                        "description": "按关键词搜索闲鱼在售商品，返回精简候选列表（item_id、title、price、area、want_count、seller_nick、seller_tags、main_image_url、item_url）。单次硬上限 30 条，不做自动无限翻页。推荐配合 parse_xianyu_item 使用两段式选品：先搜 1-2 页初筛 5-8 个候选，再逐一调用 parse_xianyu_item 查看完整描述与卖家画像。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "搜索关键词（必填），如 'N100 ITX'、'索尼 A7C2'"
+                                },
+                                "page": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "default": 1,
+                                    "description": "页码（从 1 开始，建议只拉 1-2 页）"
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 30,
+                                    "default": 20,
+                                    "description": "返回候选条数（默认 20，硬上限 30）"
+                                },
+                                "sort": {
+                                    "type": "string",
+                                    "enum": ["default", "latest", "price_asc", "price_desc", "credit_desc"],
+                                    "default": "default",
+                                    "description": "排序方式：default(综合)、latest(最新发布)、price_asc(价格升序)、price_desc(价格降序)、credit_desc(信用降序)"
+                                },
+                                "min_price": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "description": "可选最低价格（人民币元）"
+                                },
+                                "max_price": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "description": "可选最高价格（人民币元）"
+                                },
+                                "personal_only": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "是否仅看个人闲置（透传 filterPersonal）"
+                                },
+                                "free_shipping": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "是否仅看包邮（透传 filterFreePostage）"
+                                },
+                                "publish_days": {
+                                    "type": "integer",
+                                    "enum": [1, 3, 7, 14],
+                                    "description": "可选发布时间筛选（最近 1 / 3 / 7 / 14 天）"
+                                },
+                                "quick_filters": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "可选额外 quickFilter 透传（如 filterAppraise 验货宝、filterNew 全新、filterHighLevelYxpSeller 超赞鱼小铺）"
+                                },
+                                "include_raw": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "是否附带上游原始 MTOP data JSON（默认 false，不建议开启以免撑爆上下文）"
+                                }
+                            },
+                            "required": ["query"]
+                        },
+                        "outputSchema": search_output_schema
+                    },
                     {
                         "name": "parse_xianyu_item",
                         "description": "解析闲鱼分享文案、短链(m.tb.cn)、商品URL或商品ID，返回结构化商品信息（标题、描述、价格/SKU、高清图片URL、热度、卖家信用与活跃度等）。",
@@ -403,7 +622,7 @@ async fn mcp_handler(
                             },
                             "required": ["input"]
                         },
-                        "outputSchema": output_schema
+                        "outputSchema": item_output_schema
                     },
                     {
                         "name": "goofish_auth_status",
@@ -429,6 +648,90 @@ async fn mcp_handler(
                 .unwrap_or_else(|| json!({}));
 
             match tool_name {
+                "search_xianyu_items" => {
+                    let query_str = args
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let page = args
+                        .get("page")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or(1);
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or(SEARCH_LIMIT_DEFAULT);
+                    let sort_str = args
+                        .get("sort")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("default");
+                    let min_price = args.get("min_price").and_then(|v| v.as_f64());
+                    let max_price = args.get("max_price").and_then(|v| v.as_f64());
+                    let personal_only = args
+                        .get("personal_only")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let free_shipping = args
+                        .get("free_shipping")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let publish_days = args
+                        .get("publish_days")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as u8);
+                    let quick_filters = args
+                        .get("quick_filters")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let include_raw = args
+                        .get("include_raw")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    match SearchSort::parse_str(sort_str) {
+                        Err(msg) => Ok(format_mcp_tool_error(
+                            "INVALID_ARGUMENT",
+                            &msg,
+                            &state.public_url,
+                        )),
+                        Ok(sort) => {
+                            let q = SearchQuery {
+                                query: query_str,
+                                page,
+                                limit,
+                                sort,
+                                min_price,
+                                max_price,
+                                personal_only,
+                                free_shipping,
+                                publish_days,
+                                quick_filters,
+                            };
+                            match search_items_core(&state.mtop, &q, include_raw).await {
+                                Ok(res) => {
+                                    let val = serde_json::to_value(&res).unwrap();
+                                    let pretty = serde_json::to_string_pretty(&val).unwrap();
+                                    Ok(json!({
+                                        "content": [{ "type": "text", "text": pretty }],
+                                        "structuredContent": val,
+                                        "isError": false
+                                    }))
+                                }
+                                Err((code, msg)) => {
+                                    Ok(format_mcp_tool_error(&code, &msg, &state.public_url))
+                                }
+                            }
+                        }
+                    }
+                }
                 "parse_xianyu_item" => {
                     let input = args.get("input").and_then(|v| v.as_str()).unwrap_or("");
                     let include_raw = args
@@ -446,21 +749,7 @@ async fn mcp_handler(
                             }))
                         }
                         Err((code, msg)) => {
-                            let qr_hint = if code == "AUTH_REQUIRED" || code == "RISK_CONTROL" {
-                                format!(
-                                    "\n请打开扫码/更新页面重新登录: {}/auth/qr",
-                                    state.public_url.trim_end_matches('/')
-                                )
-                            } else {
-                                String::new()
-                            };
-                            Ok(json!({
-                                "content": [{
-                                    "type": "text",
-                                    "text": format!("[{}] {}{}", code, msg, qr_hint)
-                                }],
-                                "isError": true
-                            }))
+                            Ok(format_mcp_tool_error(&code, &msg, &state.public_url))
                         }
                     }
                 }
@@ -511,15 +800,12 @@ async fn mcp_handler(
     (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()))
 }
 
-pub async fn run_server(
-    host: &str,
-    port: u16,
-    state: AppState,
-) -> anyhow::Result<()> {
+pub async fn run_server(host: &str, port: u16, state: AppState) -> anyhow::Result<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_handler))
         .route("/api/parse", post(api_parse))
+        .route("/api/search", post(api_search))
         .route("/auth/status", get(auth_status))
         .route("/auth/cookie", post(auth_set_cookie))
         .route("/auth/qr", get(auth_qr_page))

@@ -1,7 +1,9 @@
+use crate::mtop::SearchQuery;
 use chrono::Utc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Normalized Xianyu (Goofish) item payload returned to Agents and CLI callers.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -132,6 +134,59 @@ pub struct AppraiseInfo {
     pub promises: Vec<String>,
 }
 
+/// Lightweight candidate item returned by Xianyu PC search (`search_xianyu_items` / `goofish search`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SearchCandidate {
+    /// Numeric Xianyu item ID (can be passed directly to `parse_xianyu_item` / `goofish parse`).
+    pub item_id: String,
+    /// Listing title.
+    pub title: String,
+    /// Listed price string in CNY yuan (e.g. "299" or "299.00").
+    pub price: Option<String>,
+    /// Seller city or area string (e.g. "浙江 杭州").
+    pub area: Option<String>,
+    /// Number of users who marked "想要" (parsed integer when available).
+    pub want_count: Option<i64>,
+    /// Seller nickname.
+    pub seller_nick: Option<String>,
+    /// Concise seller / listing tags (e.g. "芝麻信用极好", "包邮", "个人闲置").
+    pub seller_tags: Vec<String>,
+    /// Full-resolution main image URL (no base64).
+    pub main_image_url: Option<String>,
+    /// Canonical Xianyu web URL (`https://www.goofish.com/item?id=<item_id>`).
+    pub item_url: String,
+}
+
+/// Normalized search response returned to Agents and CLI callers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizedSearchResponse {
+    /// Search keyword.
+    pub query: String,
+    /// Requested page number (1-indexed).
+    pub page: u32,
+    /// Effective limit applied (capped at 30).
+    pub limit: u32,
+    /// Sort mode used (`default`, `latest`, `price_asc`, `price_desc`, `credit_desc`).
+    pub sort: String,
+    /// Optional minimum price filter (CNY).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_price: Option<f64>,
+    /// Optional maximum price filter (CNY).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_price: Option<f64>,
+    /// Whether upstream indicates additional pages exist.
+    pub has_next_page: bool,
+    /// Number of candidate items returned in `items`.
+    pub total_returned: usize,
+    /// UTC timestamp (RFC3339) when this search was executed.
+    pub fetched_at: String,
+    /// Lightweight deduplicated candidate items.
+    pub items: Vec<SearchCandidate>,
+    /// Optional raw upstream `data` JSON (included only when raw=true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
 fn str_at(v: &Value, keys: &[&str]) -> Option<String> {
     let mut cur = v;
     for k in keys {
@@ -162,6 +217,233 @@ fn bool_at(v: &Value, keys: &[&str]) -> Option<bool> {
         cur = cur.get(*k)?;
     }
     cur.as_bool()
+}
+
+fn normalize_url(url: String) -> String {
+    if url.starts_with("//") {
+        format!("https:{}", url)
+    } else {
+        url
+    }
+}
+
+/// Parse Chinese want-count strings like "12人想要", "1.2万人想要", "12" into integer counts.
+pub(crate) fn parse_want_count(text: &str) -> Option<i64> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut num_buf = String::new();
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num_buf.push(ch);
+            seen_digit = true;
+        } else if ch == '.' && seen_digit && !seen_dot {
+            num_buf.push(ch);
+            seen_dot = true;
+        } else if seen_digit {
+            break;
+        }
+    }
+    if num_buf.is_empty() {
+        return None;
+    }
+    let base: f64 = num_buf.parse().ok()?;
+    let mult = if s.contains('万') { 10_000.0 } else { 1.0 };
+    Some((base * mult).round() as i64)
+}
+
+fn extract_search_price(ex_content: &Value) -> Option<String> {
+    if let Some(arr) = ex_content.get("price").and_then(|v| v.as_array()) {
+        let mut combined = String::new();
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                combined.push_str(t);
+            }
+        }
+        let cleaned = combined
+            .trim()
+            .trim_start_matches('¥')
+            .trim_start_matches('￥')
+            .trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    str_at(ex_content, &["detailParams", "soldPrice"])
+        .or_else(|| str_at(ex_content, &["priceText"]))
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('¥')
+                .trim_start_matches('￥')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn collect_tag_list(group: Option<&Value>, out: &mut Vec<String>) {
+    let Some(arr) = group
+        .and_then(|g| g.get("tagList"))
+        .and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    for tag in arr {
+        if let Some(raw_text) = str_at(tag, &["data", "content"]) {
+            let text = match raw_text.as_str() {
+                "freeShippingIcon" => "包邮".to_string(),
+                _ => raw_text,
+            };
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+}
+
+fn is_recommend_flag(v: &Value) -> bool {
+    match v.get("isRecommend") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s == "true" || s == "1",
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+pub fn normalize_search_results(
+    query: &SearchQuery,
+    raw_response: &Value,
+    include_raw: bool,
+) -> NormalizedSearchResponse {
+    let data = raw_response.get("data").unwrap_or(raw_response);
+    let limit = query.normalized_limit() as usize;
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Some(result_list) = data.get("resultList").and_then(|v| v.as_array()) {
+        for entry in result_list {
+            if items.len() >= limit {
+                break;
+            }
+            let Some(row) = entry.get("data") else {
+                continue;
+            };
+            let Some(main) = row.get("item").and_then(|i| i.get("main")) else {
+                continue;
+            };
+            let Some(ex_content) = main.get("exContent") else {
+                continue;
+            };
+            let click_args = main
+                .get("clickParam")
+                .and_then(|c| c.get("args"))
+                .unwrap_or(&Value::Null);
+
+            // Skip ads & non-item recommendation cards.
+            if bool_at(ex_content, &["isAliMaMaAD"]) == Some(true) {
+                continue;
+            }
+            if let Some(biz_type) = str_at(click_args, &["biz_type"]) {
+                if biz_type != "item" {
+                    continue;
+                }
+            }
+            if is_recommend_flag(entry)
+                || is_recommend_flag(row)
+                || is_recommend_flag(main)
+                || is_recommend_flag(ex_content)
+            {
+                continue;
+            }
+
+            let Some(item_id) = str_at(ex_content, &["itemId"])
+                .or_else(|| str_at(ex_content, &["detailParams", "itemId"]))
+                .or_else(|| str_at(click_args, &["item_id"]))
+                .or_else(|| str_at(row, &["id"]))
+            else {
+                continue;
+            };
+
+            if !seen_ids.insert(item_id.clone()) {
+                continue;
+            }
+
+            let title = str_at(ex_content, &["title"])
+                .or_else(|| str_at(ex_content, &["detailParams", "title"]))
+                .or_else(|| str_at(row, &["title"]))
+                .unwrap_or_default();
+            if title.is_empty() {
+                continue;
+            }
+
+            let price = extract_search_price(ex_content);
+            let area = str_at(ex_content, &["area"]);
+
+            let seller_nick = str_at(ex_content, &["userNickName"])
+                .or_else(|| str_at(ex_content, &["userNick"]))
+                .or_else(|| str_at(ex_content, &["detailParams", "userNick"]));
+
+            let mut seller_tags = Vec::new();
+            if let Some(ident) = str_at(ex_content, &["userIdentityShow"]) {
+                seller_tags.push(ident);
+            }
+            collect_tag_list(ex_content.get("userFishShopLabel"), &mut seller_tags);
+            if let Some(fish_tags) = ex_content.get("fishTags") {
+                for key in ["r1", "r2", "r3", "r4", "r5"] {
+                    collect_tag_list(fish_tags.get(key), &mut seller_tags);
+                }
+            }
+
+            let tag_want = seller_tags
+                .iter()
+                .find(|t| t.contains("想要"))
+                .and_then(|t| parse_want_count(t));
+            let arg_want = i64_at(click_args, &["wantNum"]).filter(|&n| n > 0);
+            let field_want = str_at(ex_content, &["want"]).and_then(|w| parse_want_count(&w));
+            let want_count = tag_want
+                .or(arg_want)
+                .or(field_want)
+                .or_else(|| i64_at(click_args, &["wantNum"]));
+
+            let main_image_url = str_at(ex_content, &["picUrl"]).map(normalize_url);
+            let item_url = format!("https://www.goofish.com/item?id={}", item_id);
+
+            items.push(SearchCandidate {
+                item_id,
+                title,
+                price,
+                area,
+                want_count,
+                seller_nick,
+                seller_tags,
+                main_image_url,
+                item_url,
+            });
+        }
+    }
+
+    let has_next_page = bool_at(data, &["resultInfo", "hasNextPage"])
+        .or_else(|| bool_at(data, &["resultInfo", "searchResControlFields", "nextPage"]))
+        .unwrap_or(false);
+
+    let total_returned = items.len();
+
+    NormalizedSearchResponse {
+        query: query.query.trim().to_string(),
+        page: query.normalized_page(),
+        limit: query.normalized_limit(),
+        sort: query.sort.as_str().to_string(),
+        min_price: query.min_price,
+        max_price: query.max_price,
+        has_next_page,
+        total_returned,
+        fetched_at: Utc::now().to_rfc3339(),
+        items,
+        raw: if include_raw { Some(data.clone()) } else { None },
+    }
 }
 
 pub fn normalize_detail(
@@ -215,10 +497,7 @@ pub fn normalize_detail(
     let mut images = Vec::new();
     if let Some(arr) = item_do.get("imageInfos").and_then(|v| v.as_array()) {
         for img in arr {
-            if let Some(mut url) = str_at(img, &["url"]) {
-                if url.starts_with("//") {
-                    url = format!("https:{}", url);
-                }
+            if let Some(url) = str_at(img, &["url"]).map(normalize_url) {
                 images.push(ImageInfo {
                     url,
                     is_major: bool_at(img, &["major"]).unwrap_or(false),
@@ -368,13 +647,7 @@ pub fn normalize_detail(
             city: str_at(seller_do, &["city"]),
             publish_city: str_at(seller_do, &["publishCity"]),
             signature: str_at(seller_do, &["signature"]),
-            portrait_url: str_at(seller_do, &["portraitUrl"]).map(|u| {
-                if u.starts_with("//") {
-                    format!("https:{}", u)
-                } else {
-                    u
-                }
-            }),
+            portrait_url: str_at(seller_do, &["portraitUrl"]).map(normalize_url),
             user_reg_days: i64_at(seller_do, &["userRegDay"]),
             has_sold_count: i64_at(seller_do, &["hasSoldNumInteger"]),
             item_count: i64_at(seller_do, &["itemCount"]),
@@ -396,4 +669,114 @@ pub fn normalize_detail(
 pub fn json_schema_value() -> Value {
     let schema = schemars::schema_for!(NormalizedItem);
     serde_json::to_value(schema).expect("failed to serialize JSON schema")
+}
+
+pub fn search_json_schema_value() -> Value {
+    let schema = schemars::schema_for!(NormalizedSearchResponse);
+    serde_json::to_value(schema).expect("failed to serialize search JSON schema")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mtop::SearchSort;
+    use serde_json::json;
+
+    #[test]
+    fn test_parse_want_count() {
+        assert_eq!(parse_want_count("15人想要"), Some(15));
+        assert_eq!(parse_want_count("1.2万人想要"), Some(12000));
+        assert_eq!(parse_want_count("0人想要"), Some(0));
+        assert_eq!(parse_want_count(""), None);
+    }
+
+    #[test]
+    fn test_normalize_search_results_filters_ads_and_dedups() {
+        let q = SearchQuery {
+            query: "N100 ITX".to_string(),
+            page: 1,
+            limit: 5,
+            sort: SearchSort::Default,
+            min_price: None,
+            max_price: None,
+            personal_only: false,
+            free_shipping: false,
+            publish_days: None,
+            quick_filters: vec![],
+        };
+        let raw = json!({
+            "data": {
+                "resultInfo": { "hasNextPage": true },
+                "resultList": [
+                    {
+                        "data": {
+                            "item": {
+                                "main": {
+                                    "clickParam": { "args": { "biz_type": "item", "wantNum": "23" } },
+                                    "exContent": {
+                                        "itemId": "111222333",
+                                        "title": "N100 ITX 软路由主板 自用",
+                                        "price": [{ "text": "¥" }, { "text": "499" }],
+                                        "area": "浙江 杭州",
+                                        "userNickName": "个人卖家A",
+                                        "picUrl": "//img.alicdn.com/bao/uploaded/i1/test.jpg",
+                                        "isAliMaMaAD": false,
+                                        "fishTags": {
+                                            "r1": { "tagList": [{ "data": { "content": "包邮" } }] },
+                                            "r3": { "tagList": [{ "data": { "content": "芝麻信用极好" } }] }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "item": {
+                                "main": {
+                                    "clickParam": { "args": { "biz_type": "item" } },
+                                    "exContent": {
+                                        "itemId": "999888777",
+                                        "title": "广告推广",
+                                        "price": [{ "text": "99" }],
+                                        "isAliMaMaAD": true
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "data": {
+                            "item": {
+                                "main": {
+                                    "clickParam": { "args": { "biz_type": "item" } },
+                                    "exContent": {
+                                        "itemId": "111222333",
+                                        "title": "重复项",
+                                        "price": [{ "text": "499" }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let norm = normalize_search_results(&q, &raw, false);
+        assert_eq!(norm.total_returned, 1);
+        assert!(norm.has_next_page);
+        let item = &norm.items[0];
+        assert_eq!(item.item_id, "111222333");
+        assert_eq!(item.price.as_deref(), Some("499"));
+        assert_eq!(item.want_count, Some(23));
+        assert_eq!(item.area.as_deref(), Some("浙江 杭州"));
+        assert_eq!(item.seller_nick.as_deref(), Some("个人卖家A"));
+        assert_eq!(item.seller_tags, vec!["包邮", "芝麻信用极好"]);
+        assert_eq!(
+            item.main_image_url.as_deref(),
+            Some("https://img.alicdn.com/bao/uploaded/i1/test.jpg")
+        );
+        assert_eq!(item.item_url, "https://www.goofish.com/item?id=111222333");
+    }
 }
