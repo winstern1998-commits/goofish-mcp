@@ -528,6 +528,42 @@ impl OAuthStore {
         }
         true
     }
+
+    /// Return secret-free OAuth 2.1 lifecycle metadata for status & dashboard display.
+    pub fn summary(&self) -> Value {
+        let now = now_secs();
+        let guard = self.inner.lock().unwrap();
+        let active_access: Vec<&TokenRecord> = guard
+            .access_tokens
+            .values()
+            .filter(|r| r.expires_at > now)
+            .collect();
+        let active_refresh: Vec<&TokenRecord> = guard
+            .refresh_tokens
+            .values()
+            .filter(|r| r.expires_at > now)
+            .collect();
+
+        let fmt_ts = |ts: u64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0)
+                .map(|dt| dt.to_rfc3339())
+        };
+
+        let latest_access = active_access.iter().max_by_key(|r| r.issued_at);
+        let latest_refresh = active_refresh.iter().max_by_key(|r| r.issued_at);
+
+        json!({
+            "client_count": guard.clients.len(),
+            "active_access_tokens": active_access.len(),
+            "active_refresh_tokens": active_refresh.len(),
+            "access_ttl_days": self.access_token_ttl / 86400,
+            "refresh_ttl_days": self.refresh_token_ttl / 86400,
+            "latest_access_issued_at": latest_access.and_then(|r| fmt_ts(r.issued_at)),
+            "latest_access_expires_at": latest_access.and_then(|r| fmt_ts(r.expires_at)),
+            "latest_refresh_issued_at": latest_refresh.and_then(|r| fmt_ts(r.issued_at)),
+            "latest_refresh_expires_at": latest_refresh.and_then(|r| fmt_ts(r.expires_at)),
+        })
+    }
 }
 
 pub fn build_protected_resource_metadata(origin: &str) -> Value {

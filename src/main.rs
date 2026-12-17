@@ -1,3 +1,4 @@
+mod auth_history;
 mod cookie;
 mod im;
 mod keepalive;
@@ -206,6 +207,12 @@ enum AuthCommands {
     Set { cookie: String },
     /// 检查当前 Cookie 与闲鱼在线登录状态
     Status,
+    /// 查看历次登录态生效起点、续期、失效与存活时长历史
+    History {
+        /// 返回最近多少条生命周期事件
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
     /// 手动执行一次保活与 _m_h5_tk 续期
     Keepalive,
 }
@@ -423,6 +430,12 @@ async fn main() -> Result<()> {
         Commands::Auth { action } => match action {
             AuthCommands::Set { cookie } => {
                 let count = mtop.cookies().replace_from_string(&cookie).await?;
+                auth_history::record(
+                    "login_cookie_import",
+                    "main_cookie",
+                    true,
+                    format!("CLI 手动导入 {} 项 Cookie", count),
+                );
                 let _ = mtop.refresh_mtop_token().await;
                 let ok = mtop.check_has_login().await.unwrap_or(false);
                 println!(
@@ -439,6 +452,7 @@ async fn main() -> Result<()> {
             AuthCommands::Status => {
                 let snap = mtop.cookies().snapshot().await;
                 let ok = mtop.check_has_login().await.unwrap_or(false);
+                let lifecycle = auth_history::summarize(10, snap.updated_at, Some(ok));
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -450,9 +464,15 @@ async fn main() -> Result<()> {
                         "last_active_at": snap.last_active_at,
                         "last_keepalive_at": snap.last_keepalive_at,
                         "last_keepalive_ok": snap.last_keepalive_ok,
-                        "last_error": snap.last_error
+                        "last_error": snap.last_error,
+                        "current_session": lifecycle.current_session,
                     }))?
                 );
+            }
+            AuthCommands::History { limit } => {
+                let snap = mtop.cookies().snapshot().await;
+                let summary = auth_history::summarize(limit.clamp(1, 200), snap.updated_at, None);
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             }
             AuthCommands::Keepalive => match keepalive::run_once(&mtop).await {
                 Ok(()) => println!(
@@ -521,6 +541,7 @@ async fn main() -> Result<()> {
                 bearer_token,
                 public_url,
                 oauth: oauth_store,
+                qr_tickets: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             };
             server::run_server(&host, port, state).await?;
         }

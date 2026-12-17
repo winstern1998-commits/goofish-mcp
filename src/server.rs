@@ -1,3 +1,4 @@
+use crate::auth_history;
 use crate::im::{self, ChatListResponse, ChatMessagesResponse};
 use crate::mtop::{MtopClient, MtopError, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX};
 use crate::oauth::{self, OAuthStore};
@@ -14,13 +15,19 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
 use axum::routing::{get, options, post};
 use axum::Router;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use base64::Engine;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
+
+const ADMIN_COOKIE_NAME: &str = "goofish_admin_session";
+const ADMIN_COOKIE_TTL_SECS: i64 = 90 * 86400;
+const QR_TICKET_TTL_SECS: i64 = 600;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,6 +35,110 @@ pub struct AppState {
     pub bearer_token: String,
     pub public_url: String,
     pub oauth: Arc<OAuthStore>,
+    pub qr_tickets: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+}
+
+fn sign_admin_cookie(bearer_token: &str, issued_at: i64, expires_at: i64, nonce: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "goofish-admin-session:{}:{}:{}:{}",
+            bearer_token, issued_at, expires_at, nonce
+        )
+        .as_bytes(),
+    );
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn mint_admin_session_cookie(state: &AppState) -> HeaderValue {
+    let now = chrono::Utc::now().timestamp();
+    let expires_at = now + ADMIN_COOKIE_TTL_SECS;
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = BASE64_URL.encode(nonce_bytes);
+    let sig = sign_admin_cookie(&state.bearer_token, now, expires_at, &nonce);
+    let val = format!("{}.{}.{}.{}", now, expires_at, nonce, sig);
+    let secure = if state.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie_str = format!(
+        "{}={}; Path=/auth; Max-Age={}; HttpOnly; SameSite=Lax{}",
+        ADMIN_COOKIE_NAME, val, ADMIN_COOKIE_TTL_SECS, secure
+    );
+    HeaderValue::from_str(&cookie_str)
+        .unwrap_or_else(|_| HeaderValue::from_static("goofish_admin_session=; Path=/auth; Max-Age=0"))
+}
+
+fn has_valid_admin_cookie(headers: &HeaderMap, state: &AppState) -> bool {
+    if state.bearer_token.is_empty() {
+        return true;
+    }
+    let Some(raw_cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp();
+    for part in raw_cookie.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if k.trim() != ADMIN_COOKIE_NAME {
+            continue;
+        }
+        let segs: Vec<&str> = v.trim().split('.').collect();
+        if segs.len() != 4 {
+            continue;
+        }
+        let (Ok(issued_at), Ok(expires_at)) = (segs[0].parse::<i64>(), segs[1].parse::<i64>()) else {
+            continue;
+        };
+        if expires_at <= now || issued_at > now + 300 {
+            continue;
+        }
+        let expected = sign_admin_cookie(&state.bearer_token, issued_at, expires_at, segs[2]);
+        if oauth::safe_equal(segs[3], &expected) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn issue_qr_magic_url(state: &AppState) -> String {
+    let origin = state.public_url.trim_end_matches('/');
+    let now = chrono::Utc::now().timestamp();
+    let mut bytes = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let ticket = BASE64_URL.encode(bytes);
+    if let Ok(mut guard) = state.qr_tickets.lock() {
+        guard.retain(|_, exp| *exp > now);
+        guard.insert(ticket.clone(), now + QR_TICKET_TTL_SECS);
+    }
+    format!("{}/auth/qr?ticket={}", origin, ticket)
+}
+
+fn consume_qr_ticket(state: &AppState, ticket: &str) -> bool {
+    let trimmed = ticket.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if let Ok(mut guard) = state.qr_tickets.lock() {
+        guard.retain(|_, exp| *exp > now);
+        if let Some(exp) = guard.remove(trimmed) {
+            return exp > now;
+        }
+    }
+    false
+}
+
+fn check_admin_auth(
+    headers: &HeaderMap,
+    query: Option<&HashMap<String, String>>,
+    state: &AppState,
+) -> bool {
+    check_auth(headers, query, state) || has_valid_admin_cookie(headers, state)
 }
 
 fn check_auth(
@@ -875,11 +986,12 @@ async fn auth_status(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !check_auth(&headers, Some(&q), &state) {
+    if !check_admin_auth(&headers, Some(&q), &state) {
         return unauthorized_response(&state);
     }
     let snap = state.mtop.cookies().snapshot().await;
     let live_ok = state.mtop.check_has_login().await.unwrap_or(false);
+    let lifecycle = auth_history::summarize(10, snap.updated_at, Some(live_ok));
     (
         StatusCode::OK,
         Json(json!({
@@ -891,10 +1003,73 @@ async fn auth_status(
             "last_keepalive_at": snap.last_keepalive_at,
             "last_keepalive_ok": snap.last_keepalive_ok,
             "last_error": snap.last_error,
-            "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/'))
+            "oauth": state.oauth.summary(),
+            "current_session": lifecycle.current_session,
+            "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/')),
+            "auth_qr_magic_url": issue_qr_magic_url(&state)
         })),
     )
         .into_response()
+}
+
+async fn auth_history_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !check_admin_auth(&headers, Some(&q), &state) {
+        return unauthorized_response(&state);
+    }
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let snap = state.mtop.cookies().snapshot().await;
+    let live_ok = state.mtop.check_has_login().await.unwrap_or(false);
+    let lifecycle = auth_history::summarize(limit, snap.updated_at, Some(live_ok));
+    (
+        StatusCode::OK,
+        Json(json!({
+            "logged_in": live_ok,
+            "cookie_count": snap.cookies.len(),
+            "has_m_h5_tk": state.mtop.cookies().m_h5_tk_token().await.is_some(),
+            "updated_at": snap.updated_at,
+            "last_active_at": snap.last_active_at,
+            "last_keepalive_at": snap.last_keepalive_at,
+            "last_keepalive_ok": snap.last_keepalive_ok,
+            "last_error": snap.last_error,
+            "oauth": state.oauth.summary(),
+            "lifecycle": lifecycle
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AdminSessionRequest {
+    token: String,
+}
+
+async fn auth_admin_session(
+    State(state): State<AppState>,
+    Json(req): Json<AdminSessionRequest>,
+) -> Response {
+    let trimmed = req.token.trim();
+    let valid = state.bearer_token.is_empty()
+        || oauth::safe_equal(trimmed, &state.bearer_token)
+        || state.oauth.is_access_token_valid(trimmed);
+    if !valid {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Token 无效" })),
+        )
+            .into_response();
+    }
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, mint_admin_session_cookie(&state));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -908,11 +1083,17 @@ async fn auth_set_cookie(
     Query(q): Query<HashMap<String, String>>,
     Json(req): Json<SetCookieRequest>,
 ) -> Response {
-    if !check_auth(&headers, Some(&q), &state) {
+    if !check_admin_auth(&headers, Some(&q), &state) {
         return unauthorized_response(&state);
     }
     match state.mtop.cookies().replace_from_string(&req.cookie).await {
         Ok(count) => {
+            auth_history::record(
+                "login_cookie_import",
+                "main_cookie",
+                true,
+                format!("Web 页面手动导入 {} 项 Cookie", count),
+            );
             let _ = state.mtop.refresh_mtop_token().await;
             let live_ok = state.mtop.check_has_login().await.unwrap_or(false);
             (
@@ -939,7 +1120,7 @@ async fn auth_qr_start(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if !check_auth(&headers, Some(&q), &state) {
+    if !check_admin_auth(&headers, Some(&q), &state) {
         return unauthorized_response(&state);
     }
     match qr::generate_qr(&state.mtop).await {
@@ -964,7 +1145,7 @@ async fn auth_qr_poll(
     Query(q): Query<HashMap<String, String>>,
     Json(req): Json<QrPollRequest>,
 ) -> Response {
-    if !check_auth(&headers, Some(&q), &state) {
+    if !check_admin_auth(&headers, Some(&q), &state) {
         return unauthorized_response(&state);
     }
     match qr::poll_qr(&state.mtop, &req.t, &req.ck).await {
@@ -981,100 +1162,382 @@ async fn auth_qr_page(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, Some(&q), &state) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Html("<h3>401 Unauthorized</h3><p>请在 URL 附上 <code>?token=...</code> 或携带 Bearer Token。</p>".to_string()),
-        );
+) -> Response {
+    // 1. One-time Magic Link (?ticket=...) -> set 90-day HttpOnly admin cookie & strip query
+    if let Some(ticket) = q.get("ticket") {
+        if consume_qr_ticket(&state, ticket) {
+            let mut resp = Redirect::to("/auth/qr").into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, mint_admin_session_cookie(&state));
+            return resp;
+        }
     }
-    let token_js = serde_json::to_string(&state.bearer_token).unwrap_or_else(|_| "\"\"".to_string());
-    let html = format!(
-        r#"<!doctype html>
+
+    // 2. Legacy ?token=... -> set 90-day HttpOnly admin cookie & strip token from URL bar
+    if let Some(tok) = q.get("token") {
+        let trimmed = tok.trim();
+        if state.bearer_token.is_empty()
+            || oauth::safe_equal(trimmed, &state.bearer_token)
+            || state.oauth.is_access_token_valid(trimmed)
+        {
+            let mut resp = Redirect::to("/auth/qr").into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, mint_admin_session_cookie(&state));
+            return resp;
+        }
+    }
+
+    // 3. Check existing HttpOnly admin cookie or Bearer header
+    if !check_admin_auth(&headers, None, &state) {
+        let login_html = r#"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Goofish 扫码登录 / Cookie 更新</title>
+<title>Goofish 控制台认证</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:24px; display:flex; justify-content:center; }}
-  .card {{ background:#fff; border-radius:16px; box-shadow:0 6px 24px rgba(15,23,42,.08); max-width:440px; width:100%; padding:24px; text-align:center; }}
-  h1 {{ font-size:20px; margin:0 0 8px; }}
-  p.sub {{ font-size:13px; color:#64748b; margin:0 0 18px; }}
-  #qrbox {{ display:inline-flex; align-items:center; justify-content:center; width:256px; height:256px; border:1px solid #e2e8f0; border-radius:12px; background:#fff; margin-bottom:14px; }}
-  #status {{ font-size:14px; padding:10px 12px; border-radius:10px; background:#f1f5f9; margin-bottom:14px; }}
-  button {{ background:#0f172a; color:#fff; border:none; border-radius:10px; padding:10px 16px; cursor:pointer; font-size:14px; }}
-  button:hover {{ opacity:.9; }}
-  details {{ text-align:left; margin-top:18px; border-top:1px solid #e2e8f0; padding-top:14px; }}
-  textarea {{ width:100%; box-sizing:border-box; min-height:84px; margin:8px 0; padding:8px; border:1px solid #cbd5e1; border-radius:8px; font-family:monospace; font-size:12px; }}
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#f8fafc; color:#0f172a; margin:0; padding:32px 16px; display:flex; justify-content:center; }
+  .card { background:#fff; border-radius:16px; box-shadow:0 6px 24px rgba(15,23,42,.08); max-width:420px; width:100%; padding:28px; }
+  h1 { font-size:20px; margin:0 0 8px; }
+  p { font-size:13px; color:#475569; line-height:1.6; margin:0 0 16px; }
+  input { width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #cbd5e1; border-radius:10px; font-size:14px; margin-bottom:12px; }
+  button { width:100%; background:#0f172a; color:#fff; border:none; border-radius:10px; padding:11px; font-size:14px; cursor:pointer; }
+  button:hover { opacity:.92; }
+  .tip { margin-top:14px; font-size:12px; color:#64748b; background:#f1f5f9; padding:10px 12px; border-radius:10px; }
+  #err { color:#dc2626; font-size:13px; margin-top:10px; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>闲鱼扫码登录</h1>
-  <p class="sub">打开手机闲鱼 App 扫一扫，确认后 Cookie 自动保存</p>
-  <div id="qrbox">加载中...</div>
-  <div id="status">正在生成二维码...</div>
-  <button onclick="startQr()">刷新二维码</button>
-  <details>
-    <summary style="cursor:pointer;font-size:13px;color:#475569;">兜底：手动粘贴浏览器 Cookie（遇到滑块时使用）</summary>
-    <textarea id="cookieInput" placeholder="粘贴 goofish.com 的完整 Cookie 字符串..."></textarea>
-    <button onclick="submitCookie()">保存 Cookie</button>
-    <div id="cookieMsg" style="font-size:12px;margin-top:8px;color:#475569;"></div>
-  </details>
+  <h1>Goofish 登录态控制台</h1>
+  <p>首次访问需验证一次权限，验证后浏览器会自动保存 90 天安全登录态（HttpOnly Cookie），以后直接点书签免密进入。</p>
+  <input id="tok" type="password" placeholder="粘贴 ~/.local/share/goofish/token.txt 内容" />
+  <button onclick="doLogin()">验证并记住本浏览器</button>
+  <div id="err"></div>
+  <div class="tip">更省事的方式：在 Gemini 对话中调用 <code>goofish_auth_status</code>，直接点击返回的 <b>10 分钟一次性免密链接</b>，无需手动找 Token。</div>
 </div>
 <script>
-const TOKEN = {token_js};
-const AUTH_HDR = {{ "Authorization": "Bearer " + TOKEN, "Content-Type": "application/json" }};
+async function doLogin() {
+  const token = document.getElementById("tok").value.trim();
+  if (!token) return;
+  const r = await fetch("/auth/session", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token })
+  });
+  if (r.ok) { location.reload(); }
+  else { document.getElementById("err").textContent = "Token 无效，请检查后重试"; }
+}
+document.getElementById("tok").addEventListener("keydown", e => { if (e.key === "Enter") doLogin(); });
+</script>
+</body>
+</html>"#;
+        return (StatusCode::UNAUTHORIZED, Html(login_html.to_string())).into_response();
+    }
+
+    let html = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Goofish 登录态与生命周期控制台</title>
+<style>
+  :root { --bg:#f8fafc; --card:#ffffff; --text:#0f172a; --muted:#64748b; --border:#e2e8f0; --ok:#16a34a; --ok-bg:#dcfce7; --warn:#d97706; --warn-bg:#fef3c7; --err:#dc2626; --err-bg:#fee2e2; --info:#2563eb; --info-bg:#dbeafe; }
+  * { box-sizing:border-box; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:24px 16px 48px; }
+  .wrap { max-width:980px; margin:0 auto; }
+  .topbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+  .topbar h1 { font-size:22px; margin:0; }
+  .topbar .actions { display:flex; align-items:center; gap:10px; }
+  .badge { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:4px 10px; border-radius:999px; }
+  .badge.ok { background:var(--ok-bg); color:var(--ok); }
+  .badge.err { background:var(--err-bg); color:var(--err); }
+  .badge.warn { background:var(--warn-bg); color:var(--warn); }
+  .badge.info { background:var(--info-bg); color:var(--info); }
+  button { background:#0f172a; color:#fff; border:none; border-radius:10px; padding:9px 14px; cursor:pointer; font-size:13px; font-weight:500; }
+  button.secondary { background:#e2e8f0; color:#0f172a; }
+  button:hover { opacity:.9; }
+  .grid4 { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:18px; box-shadow:0 2px 10px rgba(15,23,42,.04); }
+  .card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; justify-content:space-between; }
+  .layer-title { font-size:12px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.3px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; }
+  .layer-val { font-size:18px; font-weight:700; margin-bottom:6px; }
+  .layer-meta { font-size:12px; color:var(--muted); line-height:1.55; }
+  .main-grid { display:grid; grid-template-columns:340px 1fr; gap:16px; margin-bottom:20px; }
+  @media (max-width: 820px) { .main-grid { grid-template-columns:1fr; } }
+  .qr-wrap { text-align:center; }
+  #qrbox { display:inline-flex; align-items:center; justify-content:center; width:232px; height:232px; border:1px solid var(--border); border-radius:12px; background:#fff; margin:8px 0 12px; }
+  #status { font-size:13px; padding:9px 12px; border-radius:10px; background:#f1f5f9; margin-bottom:12px; }
+  details { text-align:left; margin-top:14px; border-top:1px solid var(--border); padding-top:12px; }
+  textarea { width:100%; min-height:76px; margin:8px 0; padding:8px; border:1px solid #cbd5e1; border-radius:8px; font-family:monospace; font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); }
+  th { font-size:12px; color:var(--muted); font-weight:600; background:#f8fafc; }
+  .timeline { display:flex; flex-direction:column; gap:8px; max-height:420px; overflow-y:auto; }
+  .ev { display:flex; align-items:flex-start; gap:10px; padding:9px 12px; border:1px solid var(--border); border-radius:10px; font-size:13px; }
+  .ev-ts { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--muted); white-space:nowrap; min-width:136px; }
+  .ev-body { flex:1; }
+  .empty { color:var(--muted); font-size:13px; padding:12px 0; text-align:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <h1>Goofish 登录态与 Token 生命周期控制台</h1>
+    <div class="actions">
+      <span id="topBadge" class="badge info">检测中...</span>
+      <button class="secondary" onclick="loadDashboard()">刷新状态</button>
+    </div>
+  </div>
+
+  <div class="grid4">
+    <div class="card">
+      <div class="layer-title"><span>① 闲鱼主登录态</span><span id="l1Badge" class="badge info">--</span></div>
+      <div class="layer-val" id="l1Val">--</div>
+      <div class="layer-meta" id="l1Meta">加载中...</div>
+    </div>
+    <div class="card">
+      <div class="layer-title"><span>② MTOP 签名 (_m_h5_tk)</span><span id="l2Badge" class="badge info">--</span></div>
+      <div class="layer-val" id="l2Val">--</div>
+      <div class="layer-meta" id="l2Meta">约 2 小时自动静默续期</div>
+    </div>
+    <div class="card">
+      <div class="layer-title"><span>③ 私聊 IM 临时令牌</span><span class="badge info">按需签发</span></div>
+      <div class="layer-val" id="l3Val">--</div>
+      <div class="layer-meta" id="l3Meta">短连接现拿现用，不落盘</div>
+    </div>
+    <div class="card">
+      <div class="layer-title"><span>④ MCP OAuth 2.1</span><span id="l4Badge" class="badge ok">持久有效</span></div>
+      <div class="layer-val" id="l4Val">--</div>
+      <div class="layer-meta" id="l4Meta">独立于闲鱼 Cookie</div>
+    </div>
+  </div>
+
+  <div class="main-grid">
+    <div class="card qr-wrap">
+      <h2><span>扫码登录 / 更新 Cookie</span></h2>
+      <div id="qrbox">点击下方生成二维码</div>
+      <div id="status">若当前登录态有效，无需重复扫码</div>
+      <button onclick="startQr()">生成 / 刷新二维码</button>
+      <details>
+        <summary style="cursor:pointer;font-size:13px;color:#475569;">兜底：手动粘贴浏览器 Cookie</summary>
+        <textarea id="cookieInput" placeholder="粘贴 goofish.com 的完整 Cookie 字符串..."></textarea>
+        <button onclick="submitCookie()">保存 Cookie</button>
+        <div id="cookieMsg" style="font-size:12px;margin-top:8px;color:#475569;"></div>
+      </details>
+    </div>
+
+    <div class="card">
+      <h2><span>历次登录会话汇总</span><span id="sessCount" style="font-size:12px;color:#64748b;font-weight:400;"></span></h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>来源 / 状态</th>
+              <th>生效起点</th>
+              <th>结束 / 失效时间</th>
+              <th>存活</th>
+              <th>保活 / 令牌续期</th>
+            </tr>
+          </thead>
+          <tbody id="sessionsBody">
+            <tr><td colspan="6" class="empty">加载中...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span>全生命周期事件时间线</span><span id="evCount" style="font-size:12px;color:#64748b;font-weight:400;"></span></h2>
+    <div class="timeline" id="timeline">
+      <div class="empty">加载中...</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const FETCH_OPTS = { credentials: "same-origin" };
 let timer = null;
 
-async function startQr() {{
-  if (timer) {{ clearInterval(timer); timer = null; }}
-  document.getElementById("status").textContent = "正在生成二维码...";
-  const r = await fetch("/auth/qr/start", {{ method: "POST", headers: AUTH_HDR }});
+function fmtTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fmtHours(h) {
+  if (h == null) return "—";
+  if (h < 1) return `${Math.round(h * 60)} 分钟`;
+  if (h < 48) return `${h.toFixed(1)} 小时`;
+  return `${(h / 24).toFixed(1)} 天`;
+}
+
+function kindMeta(kind) {
+  const map = {
+    login_qr: ["扫码登录", "ok"],
+    login_cookie_import: ["导入Cookie", "ok"],
+    keepalive_ok: ["保活成功", "ok"],
+    keepalive_fail: ["保活失败", "warn"],
+    m_h5_tk_refresh: ["_m_h5_tk续期", "info"],
+    im_token_issued: ["IM临时令牌", "info"],
+    session_expired: ["会话失效", "err"],
+    captcha_triggered: ["触发风控", "err"],
+  };
+  return map[kind] || [kind, "info"];
+}
+
+function statusBadge(st) {
+  if (st === "active") return '<span class="badge ok">有效中</span>';
+  if (st === "expired") return '<span class="badge err">已失效</span>';
+  if (st === "replaced") return '<span class="badge warn">已替换</span>';
+  return '<span class="badge info">未知</span>';
+}
+
+async function loadDashboard() {
+  const r = await fetch("/auth/history?limit=60", FETCH_OPTS);
+  if (r.status === 401) { location.reload(); return; }
   const d = await r.json();
-  if (!r.ok) {{
+
+  const topBadge = document.getElementById("topBadge");
+  topBadge.className = "badge " + (d.logged_in ? "ok" : "err");
+  topBadge.textContent = d.logged_in ? "闲鱼登录态有效" : "闲鱼登录态已失效，请扫码";
+
+  const cur = d.lifecycle && d.lifecycle.current_session;
+
+  // Layer 1: Main Cookie
+  const l1b = document.getElementById("l1Badge");
+  l1b.className = "badge " + (d.logged_in ? "ok" : "err");
+  l1b.textContent = d.logged_in ? "在线" : "需重登";
+  document.getElementById("l1Val").textContent = cur ? ("已存活 " + fmtHours(cur.lived_hours)) : (d.logged_in ? "有效" : "未登录");
+  document.getElementById("l1Meta").innerHTML =
+    `生效起点：${fmtTime(cur ? cur.started_at : d.updated_at)}<br/>` +
+    `最近保活：${fmtTime(d.last_keepalive_at)}（成功 ${cur ? cur.keepalive_ok_count : 0} 次）<br/>` +
+    `最近活跃：${fmtTime(d.last_active_at)}`;
+
+  // Layer 2: _m_h5_tk
+  const l2b = document.getElementById("l2Badge");
+  l2b.className = "badge " + (d.has_m_h5_tk ? "ok" : "warn");
+  l2b.textContent = d.has_m_h5_tk ? "就绪" : "待刷新";
+  document.getElementById("l2Val").textContent = `续期 ${cur ? cur.m_h5_tk_refresh_count : 0} 次`;
+  document.getElementById("l2Meta").innerHTML =
+    `最近刷新：${fmtTime(cur ? cur.last_m_h5_tk_at : d.updated_at)}<br/>` +
+    `Cookie 项数：${d.cookie_count} 项（遇过期自动静默续期）`;
+
+  // Layer 3: IM Token
+  document.getElementById("l3Val").textContent = `签发 ${cur ? cur.im_token_count : 0} 次`;
+  document.getElementById("l3Meta").innerHTML =
+    `最近签发：${fmtTime(cur ? cur.last_im_token_at : null)}<br/>` +
+    `单次短连接用完即弃，不落盘`;
+
+  // Layer 4: OAuth 2.1
+  const oa = d.oauth || {};
+  document.getElementById("l4Val").textContent = `${oa.active_refresh_tokens || 0} 个长效会话`;
+  document.getElementById("l4Meta").innerHTML =
+    `Access 到期：${fmtTime(oa.latest_access_expires_at)}<br/>` +
+    `Refresh 到期：${fmtTime(oa.latest_refresh_expires_at)}<br/>` +
+    `已注册客户端：${oa.client_count || 0}`;
+
+  // Sessions Table
+  const allSessions = [];
+  if (cur) allSessions.push(cur);
+  if (d.lifecycle && Array.isArray(d.lifecycle.past_sessions)) {
+    allSessions.push(...d.lifecycle.past_sessions);
+  }
+  document.getElementById("sessCount").textContent = `共 ${allSessions.length} 次会话记录`;
+  const tbody = document.getElementById("sessionsBody");
+  if (allSessions.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty">暂无历史会话记录</td></tr>';
+  } else {
+    tbody.innerHTML = allSessions.map(s => `
+      <tr>
+        <td>#${s.session_index}</td>
+        <td>${s.source} ${statusBadge(s.status)}</td>
+        <td>${fmtTime(s.started_at)}</td>
+        <td>${s.ended_at ? fmtTime(s.ended_at) : "进行中"}${s.end_reason ? `<div style="font-size:11px;color:#64748b;">${s.end_reason}</div>` : ""}</td>
+        <td>${fmtHours(s.lived_hours)}</td>
+        <td>保活 ${s.keepalive_ok_count} / 令牌 ${s.m_h5_tk_refresh_count}</td>
+      </tr>
+    `).join("");
+  }
+
+  // Timeline
+  const evs = (d.lifecycle && d.lifecycle.recent_events) || [];
+  document.getElementById("evCount").textContent = `最近 ${evs.length} 条（累计 ${d.lifecycle ? d.lifecycle.total_events : 0} 条）`;
+  const tl = document.getElementById("timeline");
+  if (evs.length === 0) {
+    tl.innerHTML = '<div class="empty">暂无事件记录（后续扫码、保活、_m_h5_tk 刷新、IM 令牌签发和失效都会自动记录在这里）</div>';
+  } else {
+    tl.innerHTML = evs.map(e => {
+      const [label, cls] = kindMeta(e.kind);
+      return `<div class="ev">
+        <div class="ev-ts">${fmtTime(e.ts)}</div>
+        <span class="badge ${cls}">${label}</span>
+        <div class="ev-body">${e.detail}</div>
+      </div>`;
+    }).join("");
+  }
+
+  // Auto-generate QR only if currently logged out
+  if (!d.logged_in && document.getElementById("qrbox").textContent.includes("点击下方")) {
+    startQr();
+  }
+}
+
+async function startQr() {
+  if (timer) { clearInterval(timer); timer = null; }
+  document.getElementById("status").textContent = "正在生成二维码...";
+  const r = await fetch("/auth/qr/start", { method: "POST", credentials: "same-origin" });
+  const d = await r.json();
+  if (!r.ok) {
     document.getElementById("status").textContent = "生成失败: " + (d.message || r.status);
     return;
-  }}
+  }
   document.getElementById("qrbox").innerHTML = d.svg;
   document.getElementById("status").textContent = "请用手机闲鱼 App 扫码...";
-  timer = setInterval(async () => {{
-    const pr = await fetch("/auth/qr/poll", {{
+  timer = setInterval(async () => {
+    const pr = await fetch("/auth/qr/poll", {
       method: "POST",
-      headers: AUTH_HDR,
-      body: JSON.stringify({{ t: d.t, ck: d.ck }})
-    }});
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ t: d.t, ck: d.ck })
+    });
     const pd = await pr.json();
     document.getElementById("status").textContent = pd.message || pd.status;
-    if (pd.logged_in || pd.status === "EXPIRED" || pd.status === "CANCELED") {{
-      clearInterval(timer);
-      timer = null;
-    }}
-  }}, 2000);
-}}
+    if (pd.logged_in) {
+      clearInterval(timer); timer = null;
+      loadDashboard();
+    } else if (pd.status === "EXPIRED" || pd.status === "CANCELED") {
+      clearInterval(timer); timer = null;
+    }
+  }, 2000);
+}
 
-async function submitCookie() {{
+async function submitCookie() {
   const c = document.getElementById("cookieInput").value.trim();
   if (!c) return;
-  const r = await fetch("/auth/cookie", {{
+  const r = await fetch("/auth/cookie", {
     method: "POST",
-    headers: AUTH_HDR,
-    body: JSON.stringify({{ cookie: c }})
-  }});
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cookie: c })
+  });
   const d = await r.json();
   document.getElementById("cookieMsg").textContent = d.ok
     ? ("已保存 " + d.cookie_count + " 项 Cookie，登录校验: " + (d.logged_in ? "有效" : "未通过"))
     : ("保存失败: " + d.error);
-}}
+  if (d.ok) loadDashboard();
+}
 
-startQr();
+loadDashboard();
 </script>
 </body>
-</html>"#,
-        token_js = token_js
-    );
-    (StatusCode::OK, Html(html))
+</html>"#;
+    (StatusCode::OK, Html(html.to_string())).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1097,24 +1560,32 @@ struct JsonRpcResponse {
     error: Option<Value>,
 }
 
-fn format_mcp_tool_error(code: &str, msg: &str, public_url: &str) -> Value {
+fn format_mcp_tool_error(code: &str, msg: &str, state: &AppState) -> Value {
+    let magic_url = match code {
+        "AUTH_REQUIRED" | "CAPTCHA_REQUIRED" => Some(issue_qr_magic_url(state)),
+        _ => None,
+    };
     let hint = match code {
         "AUTH_REQUIRED" | "CAPTCHA_REQUIRED" => format!(
-            "\n请不要循环重试，请打开扫码/Cookie 更新页面处理后重试: {}/auth/qr",
-            public_url.trim_end_matches('/')
+            "\n请不要循环重试，点击下方 10 分钟一次性免密链接直接扫码/更新 Cookie（无需手动找 Token）: {}",
+            magic_url.as_deref().unwrap_or("")
         ),
         "RATE_LIMITED" => "\n已触发闲鱼限流熔断，请暂停请求并稍后再试。".to_string(),
         _ => String::new(),
     };
+    let mut sc = json!({
+        "error": code,
+        "message": msg
+    });
+    if let Some(url) = magic_url {
+        sc["auth_qr_magic_url"] = json!(url);
+    }
     json!({
         "content": [{
             "type": "text",
             "text": format!("[{}] {}{}", code, msg, hint)
         }],
-        "structuredContent": {
-            "error": code,
-            "message": msg
-        },
+        "structuredContent": sc,
         "isError": true
     })
 }
@@ -1461,7 +1932,7 @@ async fn mcp_handler(
                         Err(msg) => Ok(format_mcp_tool_error(
                             "INVALID_ARGUMENT",
                             &msg,
-                            &state.public_url,
+                            &state,
                         )),
                         Ok(sort) => {
                             let q = SearchQuery {
@@ -1487,7 +1958,7 @@ async fn mcp_handler(
                                     }))
                                 }
                                 Err((code, msg)) => {
-                                    Ok(format_mcp_tool_error(&code, &msg, &state.public_url))
+                                    Ok(format_mcp_tool_error(&code, &msg, &state))
                                 }
                             }
                         }
@@ -1510,21 +1981,28 @@ async fn mcp_handler(
                             }))
                         }
                         Err((code, msg)) => {
-                            Ok(format_mcp_tool_error(&code, &msg, &state.public_url))
+                            Ok(format_mcp_tool_error(&code, &msg, &state))
                         }
                     }
                 }
                 "goofish_auth_status" => {
                     let snap = state.mtop.cookies().snapshot().await;
                     let live_ok = state.mtop.check_has_login().await.unwrap_or(false);
+                    let lifecycle = auth_history::summarize(10, snap.updated_at, Some(live_ok));
                     let payload = json!({
                         "logged_in": live_ok,
+                        "cookie_count": snap.cookies.len(),
                         "has_m_h5_tk": state.mtop.cookies().m_h5_tk_token().await.is_some(),
                         "updated_at": snap.updated_at,
                         "last_active_at": snap.last_active_at,
                         "last_keepalive_at": snap.last_keepalive_at,
                         "last_keepalive_ok": snap.last_keepalive_ok,
-                        "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/'))
+                        "last_error": snap.last_error,
+                        "oauth": state.oauth.summary(),
+                        "current_session": lifecycle.current_session,
+                        "recent_events": lifecycle.recent_events,
+                        "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/')),
+                        "auth_qr_magic_url": issue_qr_magic_url(&state)
                     });
                     Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap() }],
@@ -1544,7 +2022,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 "list_xianyu_seller_items" => {
@@ -1561,7 +2039,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 "list_my_favorites" => {
@@ -1578,7 +2056,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 "list_my_orders" => {
@@ -1594,7 +2072,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 "list_xianyu_chats" => {
@@ -1609,7 +2087,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 "get_xianyu_chat_messages" => {
@@ -1625,7 +2103,7 @@ async fn mcp_handler(
                                 "isError": false
                             }))
                         }
-                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state)),
                     }
                 }
                 _ => Err(json!({
@@ -1677,6 +2155,8 @@ pub async fn run_server(host: &str, port: u16, state: AppState) -> anyhow::Resul
         .route("/api/chats", post(api_chats_list).options(cors_preflight))
         .route("/api/chats/messages", post(api_chat_messages).options(cors_preflight))
         .route("/auth/status", get(auth_status))
+        .route("/auth/history", get(auth_history_handler))
+        .route("/auth/session", post(auth_admin_session))
         .route("/auth/cookie", post(auth_set_cookie))
         .route("/auth/qr", get(auth_qr_page))
         .route("/auth/qr/start", post(auth_qr_start))

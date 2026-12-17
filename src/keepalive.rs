@@ -20,6 +20,8 @@ pub async fn run_once(mtop: &MtopClient) -> Result<(), String> {
     if !has_login {
         let msg = "hasLogin.do 显示会话已失效，需重新扫码或更新 Cookie".to_string();
         mtop.cookies().mark_keepalive(false, Some(msg.clone())).await;
+        crate::auth_history::record("keepalive_fail", "main_cookie", false, &msg);
+        crate::auth_history::record("session_expired", "main_cookie", false, "hasLogin.do 返回未登录");
         return Err(msg);
     }
 
@@ -31,6 +33,7 @@ pub async fn run_once(mtop: &MtopClient) -> Result<(), String> {
 
     mtop.refresh_mtop_token().await.map_err(|e| {
         let s = e.to_string();
+        crate::auth_history::record("keepalive_fail", "main_cookie", false, &s);
         s
     })?;
 
@@ -50,6 +53,7 @@ pub async fn run_once(mtop: &MtopClient) -> Result<(), String> {
     }
 
     mtop.cookies().mark_keepalive(true, None).await;
+    crate::auth_history::record("keepalive_ok", "main_cookie", true, "拟人化保活成功，Cookie 已静默续期");
     Ok(())
 }
 

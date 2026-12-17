@@ -143,6 +143,7 @@ pub async fn poll_qr(mtop: &MtopClient, t: &str, ck: &str) -> Result<QrPollResul
 
     match status.as_str() {
         "CONFIRMED" => {
+            crate::auth_history::record("login_qr", "main_cookie", true, "扫码登录成功，主登录态生效");
             // Warm up MTOP cookies (_m_h5_tk / _m_h5_tk_enc) immediately after login
             let _ = mtop.refresh_mtop_token().await;
             mtop.cookies().mark_active().await;

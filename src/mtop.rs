@@ -495,18 +495,34 @@ impl MtopClient {
 
     fn map_classified_err(api: &str, kind: &str, msg: String) -> MtopError {
         match kind {
-            "CAPTCHA_REQUIRED" => MtopError::CaptchaRequired(format!(
-                "触发闲鱼风控/滑块验证，已立即熔断 ({})",
-                msg
-            )),
+            "CAPTCHA_REQUIRED" => {
+                crate::auth_history::record(
+                    "captcha_triggered",
+                    "risk_control",
+                    false,
+                    format!("{}: {}", api, msg),
+                );
+                MtopError::CaptchaRequired(format!(
+                    "触发闲鱼风控/滑块验证，已立即熔断 ({})",
+                    msg
+                ))
+            }
             "RATE_LIMITED" => MtopError::RateLimited(format!(
                 "触发闲鱼限流/拒绝访问，已立即熔断 ({})",
                 msg
             )),
-            "AUTH_REQUIRED" => MtopError::AuthRequired(format!(
-                "登录态失效，请重新扫码 ({})",
-                msg
-            )),
+            "AUTH_REQUIRED" => {
+                crate::auth_history::record(
+                    "session_expired",
+                    "main_cookie",
+                    false,
+                    format!("{}: {}", api, msg),
+                );
+                MtopError::AuthRequired(format!(
+                    "登录态失效，请重新扫码 ({})",
+                    msg
+                ))
+            }
             _ => MtopError::Upstream(format!("{} 返回失败: {}", api, msg)),
         }
     }
@@ -539,10 +555,27 @@ impl MtopClient {
                 }
                 let second = self.post_mtop_once(url, api, spm_cnt, data_val).await?;
                 match Self::classify_ret(&second) {
-                    Ok(()) => Ok(second),
-                    Err(("TOKEN_EXPIRED", m)) | Err(("AUTH_REQUIRED", m)) => Err(
-                        MtopError::AuthRequired(format!("令牌刷新后仍需重新登录 ({})", m)),
-                    ),
+                    Ok(()) => {
+                        crate::auth_history::record(
+                            "m_h5_tk_refresh",
+                            "m_h5_tk",
+                            true,
+                            format!("{} 触发 _m_h5_tk 自动续期成功", api),
+                        );
+                        Ok(second)
+                    }
+                    Err(("TOKEN_EXPIRED", m)) | Err(("AUTH_REQUIRED", m)) => {
+                        crate::auth_history::record(
+                            "session_expired",
+                            "main_cookie",
+                            false,
+                            format!("{} 令牌刷新后仍失效: {}", api, m),
+                        );
+                        Err(MtopError::AuthRequired(format!(
+                            "令牌刷新后仍需重新登录 ({})",
+                            m
+                        )))
+                    }
                     Err((kind, m)) => Err(Self::map_classified_err(api, kind, m)),
                 }
             }
@@ -583,13 +616,21 @@ impl MtopClient {
     }
 
     pub async fn refresh_mtop_token(&self) -> Result<Value, MtopError> {
-        self.post_mtop(
-            LOGIN_USER_URL,
-            "mtop.taobao.idlemessage.pc.loginuser.get",
-            "a21ybx.home.0.0",
-            "{}",
-        )
-        .await
+        let res = self
+            .post_mtop(
+                LOGIN_USER_URL,
+                "mtop.taobao.idlemessage.pc.loginuser.get",
+                "a21ybx.home.0.0",
+                "{}",
+            )
+            .await?;
+        crate::auth_history::record(
+            "m_h5_tk_refresh",
+            "m_h5_tk",
+            true,
+            "loginuser.get 刷新 _m_h5_tk 成功",
+        );
+        Ok(res)
     }
 
     pub async fn get_user_nav(&self) -> Result<Value, MtopError> {
@@ -721,13 +762,21 @@ impl MtopClient {
             "appKey": crate::im::IM_APP_KEY,
             "deviceId": device_id,
         });
-        self.post_mtop(
-            IM_LOGIN_TOKEN_URL,
-            "mtop.taobao.idlemessage.pc.login.token",
-            "a21ybx.im.0.0",
-            &data.to_string(),
-        )
-        .await
+        let res = self
+            .post_mtop(
+                IM_LOGIN_TOKEN_URL,
+                "mtop.taobao.idlemessage.pc.login.token",
+                "a21ybx.im.0.0",
+                &data.to_string(),
+            )
+            .await?;
+        crate::auth_history::record(
+            "im_token_issued",
+            "im_token",
+            true,
+            "私聊 IM 临时 accessToken 已签发（用完即弃）",
+        );
+        Ok(res)
     }
 
     pub async fn check_has_login(&self) -> Result<bool, MtopError> {

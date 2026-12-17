@@ -14,10 +14,11 @@
 - **服务端防并发风控护栏**：
   - **全局异步串行限速门控**：`MtopClient` 内部通过异步互斥锁将所有 MTOP 请求严格串行化，两次请求间强制插入 **1.5–3.0 秒随机抖动间隔**，防止外部 Agent 并发轰炸详情接口。
   - **风控立即熔断**：识别 `RGV587_ERROR`、滑块/人机验证页、HTTP 403/429 及上游限流码，命中即刻熔断并返回结构化错误 `CAPTCHA_REQUIRED` / `RATE_LIMITED`，禁止死循环重试。
-- **两层 Cookie 自动续期 + 拟人化保活**：
+- **两层 Cookie 自动续期 + 拟人化保活 + 生命周期控制台**：
   - `_m_h5_tk` 过期自动静默刷新并重试一次；
   - 后台按 `Asia/Shanghai` 作息（深夜 `00:30–07:30` 静默，日间早/午/晚随机 1–3 次，若 2.5 小时内已有真实查询则自动跳过）执行 `hasLogin.do` + `loginuser.get` 保活；
-  - 失效时提供 `/auth/qr` 扫码页（以及滑块兜底的手动 Cookie 粘贴）。
+  - `/auth/qr` 升级为 **4 层 Token 状态与全生命周期时间线控制台**（记录于 `~/.local/share/goofish/auth_history.jsonl`，无明文凭据；CLI 可用 `goofish auth history` 查看）；
+  - **免感知 Token 访问**：MCP `goofish_auth_status` 与 `AUTH_REQUIRED` 报错自动签发 **10 分钟一次性免密链接**（`/auth/qr?ticket=...`），首次点击即在浏览器种下 90 天 `HttpOnly` 安全管理 Cookie，后续直接点书签访问 `/auth/qr` 即可。
 
 ## 推荐两段式选品工作流
 
