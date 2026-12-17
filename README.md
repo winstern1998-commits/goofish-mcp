@@ -7,8 +7,10 @@
 - **轻量关键词搜索**：封装 PC 端 `mtop.taobao.idlemtopsearch.pc.search`，支持分页（不做自动无限翻页）、条数硬上限（默认 20 / 上限 30）、多维排序（综合 / 最新 / 价格升序 / 价格降序 / 信用降序）、价格区间及个人闲置/包邮/发布天数/验货宝等快速筛选，自动过滤广告与重复卡片并输出精简候选结构。
 - **全格式详情解析**：直接丢入整段闲鱼分享口令（含 `m.tb.cn` JS 跳转短链）、`goofish.com` 商品链接或纯数字 `itemId`，自动提取 `itemId` 并拉取 `mtop.taobao.idle.pc.detail`。
 - **双形态接入**：
-  - **CLI + `SKILL.md`**：`goofish search "<关键词>"`、`goofish parse "<分享文本或itemId>"` 输出标准化 JSON。
-  - **Streamable HTTP MCP & REST**：`POST /mcp` 暴露 `search_xianyu_items`、`parse_xianyu_item`、`goofish_auth_status`；REST 同步提供 `POST /api/search` 与 `POST /api/parse`（均受 Bearer Token 鉴权）。
+  - **CLI + `SKILL.md`**：`goofish search`、`goofish parse`、`goofish seller profile|items`、`goofish favorites`、`goofish orders`、`goofish chats list|messages` 均输出标准化 JSON。
+  - **Streamable HTTP MCP & REST**：`POST /mcp` 共暴露 9 个工具（`search_xianyu_items`、`parse_xianyu_item`、`goofish_auth_status`、`get_xianyu_seller_profile`、`list_xianyu_seller_items`、`list_my_favorites`、`list_my_orders`、`list_xianyu_chats`、`get_xianyu_chat_messages`）；REST 同步提供 `/api/search`、`/api/parse`、`/api/seller/profile`、`/api/seller/items`、`/api/favorites`、`/api/orders`、`/api/chats`、`/api/chats/messages`（均受 OAuth 2.1 / Bearer Token 鉴权）。
+- **只读私聊查看（按需短连接 IM）**：
+  - 通过 `mtop.taobao.idlemessage.pc.login.token` 获取临时 IM Token，按需连接 `wss://wss-goofish.dingtalk.com/` 拉取会话列表（`/r/Conversation/listNewestPagination`）或历史消息（`/r/MessageManager/listUserMessages`），完成后立即关闭连接并由全局异步互斥锁串行化；不常驻连接、不抢占手机/网页端在线态、**严格只读不发消息**。
 - **服务端防并发风控护栏**：
   - **全局异步串行限速门控**：`MtopClient` 内部通过异步互斥锁将所有 MTOP 请求严格串行化，两次请求间强制插入 **1.5–3.0 秒随机抖动间隔**，防止外部 Agent 并发轰炸详情接口。
   - **风控立即熔断**：识别 `RGV587_ERROR`、滑块/人机验证页、HTTP 403/429 及上游限流码，命中即刻熔断并返回结构化错误 `CAPTCHA_REQUIRED` / `RATE_LIMITED`，禁止死循环重试。

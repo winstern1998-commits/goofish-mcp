@@ -1,4 +1,5 @@
 mod cookie;
+mod im;
 mod keepalive;
 mod mtop;
 mod oauth;
@@ -90,6 +91,38 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = SchemaKind::Item)]
         kind: SchemaKind,
     },
+    /// 查询卖家主页画像或在售宝贝列表
+    Seller {
+        #[command(subcommand)]
+        action: SellerCommands,
+    },
+    /// 获取我的收藏/降价宝贝列表
+    Favorites {
+        /// 收藏类型：DEFAULT(全部) | REDUCE(降价) | VALID(有效) | INVALID(失效)
+        #[arg(long = "type", default_value = "DEFAULT")]
+        favor_type: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = SEARCH_LIMIT_DEFAULT)]
+        limit: u32,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 获取我买到的订单列表
+    Orders {
+        /// 订单状态：ALL | NOT_PAY | NOT_SHIP | SHIPPED | NOT_RATE | REFUND
+        #[arg(long, default_value = "ALL")]
+        status: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 【只读】查看与卖家的私聊会话列表及历史消息
+    Chats {
+        #[command(subcommand)]
+        action: ChatCommands,
+    },
     /// 管理闲鱼登录态与 Cookie
     Auth {
         #[command(subcommand)]
@@ -119,6 +152,49 @@ enum Commands {
         /// 关闭后台拟人化保活协程
         #[arg(long)]
         no_keepalive: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SellerCommands {
+    /// 查询卖家（或本人）的主页画像与信用信息
+    Profile {
+        /// 卖家数字 userId（留空则查询本人）
+        #[arg(long)]
+        user_id: Option<String>,
+        #[arg(long)]
+        raw: bool,
+    },
+    /// 列出卖家的在售商品（上限 30 条）
+    Items {
+        /// 卖家数字 userId
+        user_id: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = SEARCH_LIMIT_DEFAULT)]
+        limit: u32,
+        #[arg(long)]
+        raw: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChatCommands {
+    /// 列出最近的私聊会话（只读）
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
+    /// 拉取指定会话的历史消息（只读）
+    Messages {
+        /// 会话 ID（从 chats list 的 cid 获取）
+        cid: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        cursor: Option<i64>,
     },
 }
 
@@ -284,6 +360,64 @@ async fn main() -> Result<()> {
                 });
                 eprintln!("{}", serde_json::to_string_pretty(&err_json)?);
                 std::process::exit(1);
+            }
+        },
+        Commands::Seller { action } => match action {
+            SellerCommands::Profile { user_id, raw } => {
+                match server::seller_profile_core(&mtop, user_id.as_deref(), raw).await {
+                    Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                    Err((code, msg)) => {
+                        eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            SellerCommands::Items { user_id, page, limit, raw } => {
+                match server::seller_items_core(&mtop, &user_id, page, limit, raw).await {
+                    Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                    Err((code, msg)) => {
+                        eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                        std::process::exit(1);
+                    }
+                }
+            }
+        },
+        Commands::Favorites { favor_type, page, limit, raw } => {
+            match server::favorites_core(&mtop, &favor_type, page, limit, raw).await {
+                Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                Err((code, msg)) => {
+                    eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Orders { status, page, raw } => {
+            match server::orders_core(&mtop, &status, page, raw).await {
+                Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                Err((code, msg)) => {
+                    eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Chats { action } => match action {
+            ChatCommands::List { limit, cursor } => {
+                match server::chats_list_core(&mtop, limit, cursor).await {
+                    Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                    Err((code, msg)) => {
+                        eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            ChatCommands::Messages { cid, limit, cursor } => {
+                match server::chat_messages_core(&mtop, &cid, limit, cursor).await {
+                    Ok(res) => println!("{}", serde_json::to_string_pretty(&res)?),
+                    Err((code, msg)) => {
+                        eprintln!("{}", serde_json::to_string_pretty(&serde_json::json!({"error": code, "message": msg}))?);
+                        std::process::exit(1);
+                    }
+                }
             }
         },
         Commands::Auth { action } => match action {

@@ -1,8 +1,12 @@
-use crate::mtop::{MtopClient, MtopError, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT};
+use crate::im::{self, ChatListResponse, ChatMessagesResponse};
+use crate::mtop::{MtopClient, MtopError, SearchQuery, SearchSort, SEARCH_LIMIT_DEFAULT, SEARCH_LIMIT_MAX};
 use crate::oauth::{self, OAuthStore};
 use crate::qr;
 use crate::resolver;
-use crate::schema::{self, NormalizedItem, NormalizedSearchResponse};
+use crate::schema::{
+    self, NormalizedFavoritesResponse, NormalizedItem, NormalizedOrdersResponse,
+    NormalizedSearchResponse, NormalizedSellerItemsResponse, NormalizedSellerProfile,
+};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -611,6 +615,261 @@ async fn api_search(
     }
 }
 
+
+#[derive(Deserialize)]
+struct SellerProfileRequest {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+#[derive(Deserialize)]
+struct SellerItemsRequest {
+    user_id: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+#[derive(Deserialize)]
+struct FavoritesRequest {
+    #[serde(default = "default_favor_type")]
+    favor_type: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+fn default_favor_type() -> String {
+    "DEFAULT".to_string()
+}
+
+#[derive(Deserialize)]
+struct OrdersRequest {
+    #[serde(default = "default_order_status")]
+    order_status: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default)]
+    include_raw: bool,
+}
+
+fn default_order_status() -> String {
+    "ALL".to_string()
+}
+
+#[derive(Deserialize)]
+struct ChatsListRequest {
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    cursor: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct ChatMessagesRequest {
+    cid: String,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    cursor: Option<i64>,
+}
+
+pub async fn seller_profile_core(
+    mtop: &MtopClient,
+    user_id: Option<&str>,
+    include_raw: bool,
+) -> Result<NormalizedSellerProfile, (String, String)> {
+    let raw = mtop.get_user_head(user_id).await.map_err(map_mtop_err)?;
+    Ok(schema::normalize_seller_profile(user_id, &raw, include_raw))
+}
+
+pub async fn seller_items_core(
+    mtop: &MtopClient,
+    user_id: &str,
+    page: u32,
+    limit: u32,
+    include_raw: bool,
+) -> Result<NormalizedSellerItemsResponse, (String, String)> {
+    if user_id.trim().is_empty() {
+        return Err(("INVALID_ARGUMENT".to_string(), "user_id 不能为空".to_string()));
+    }
+    let lim = limit.clamp(1, SEARCH_LIMIT_MAX);
+    let raw = mtop
+        .get_user_items(user_id, page.max(1), lim)
+        .await
+        .map_err(map_mtop_err)?;
+    Ok(schema::normalize_seller_items(user_id, page.max(1), lim, &raw, include_raw))
+}
+
+pub async fn favorites_core(
+    mtop: &MtopClient,
+    favor_type: &str,
+    page: u32,
+    limit: u32,
+    include_raw: bool,
+) -> Result<NormalizedFavoritesResponse, (String, String)> {
+    let ftype = if favor_type.trim().is_empty() {
+        "DEFAULT"
+    } else {
+        favor_type.trim()
+    };
+    let lim = limit.clamp(1, SEARCH_LIMIT_MAX);
+    let raw = mtop
+        .get_favor_item_list(page.max(1), lim, ftype)
+        .await
+        .map_err(map_mtop_err)?;
+    Ok(schema::normalize_favorites(ftype, page.max(1), lim, &raw, include_raw))
+}
+
+pub async fn orders_core(
+    mtop: &MtopClient,
+    order_status: &str,
+    page: u32,
+    include_raw: bool,
+) -> Result<NormalizedOrdersResponse, (String, String)> {
+    let status = if order_status.trim().is_empty() {
+        "ALL"
+    } else {
+        order_status.trim()
+    };
+    let raw = mtop
+        .get_bought_list(page.max(1), status)
+        .await
+        .map_err(map_mtop_err)?;
+    Ok(schema::normalize_orders(status, page.max(1), &raw, include_raw))
+}
+
+pub async fn chats_list_core(
+    mtop: &MtopClient,
+    limit: u32,
+    cursor: Option<i64>,
+) -> Result<ChatListResponse, (String, String)> {
+    im::list_conversations(mtop, limit, cursor)
+        .await
+        .map_err(map_mtop_err)
+}
+
+pub async fn chat_messages_core(
+    mtop: &MtopClient,
+    cid: &str,
+    limit: u32,
+    cursor: Option<i64>,
+) -> Result<ChatMessagesResponse, (String, String)> {
+    if cid.trim().is_empty() {
+        return Err(("INVALID_ARGUMENT".to_string(), "cid 不能为空".to_string()));
+    }
+    im::get_conversation_messages(mtop, cid, limit, cursor)
+        .await
+        .map_err(map_mtop_err)
+}
+
+fn rest_error_response(state: &AppState, code: String, msg: String) -> Response {
+    let status = error_http_status(&code);
+    let qr_url = format!("{}/auth/qr", state.public_url.trim_end_matches('/'));
+    let needs_auth = code == "AUTH_REQUIRED" || code == "CAPTCHA_REQUIRED";
+    (
+        status,
+        Json(json!({
+            "error": code,
+            "message": msg,
+            "auth_qr_url": if needs_auth { Some(qr_url) } else { None }
+        })),
+    )
+        .into_response()
+}
+
+async fn api_seller_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SellerProfileRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match seller_profile_core(&state.mtop, req.user_id.as_deref(), req.include_raw).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
+async fn api_seller_items(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SellerItemsRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match seller_items_core(&state.mtop, &req.user_id, req.page, req.limit, req.include_raw).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
+async fn api_favorites(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<FavoritesRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match favorites_core(&state.mtop, &req.favor_type, req.page, req.limit, req.include_raw).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
+async fn api_orders(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OrdersRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match orders_core(&state.mtop, &req.order_status, req.page, req.include_raw).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
+async fn api_chats_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChatsListRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match chats_list_core(&state.mtop, req.limit, req.cursor).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
+async fn api_chat_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChatMessagesRequest>,
+) -> Response {
+    if !check_auth(&headers, None, &state) {
+        return unauthorized_response(&state);
+    }
+    match chat_messages_core(&state.mtop, &req.cid, req.limit, req.cursor).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())).into_response(),
+        Err((c, m)) => rest_error_response(&state, c, m),
+    }
+}
+
 async fn auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -988,6 +1247,151 @@ async fn mcp_handler(
                             "type": "object",
                             "properties": {}
                         }
+                    },
+                    {
+                        "name": "get_xianyu_seller_profile",
+                        "description": "查询指定卖家（或本人）的闲鱼主页画像：昵称、IP归属地、个人简介、粉丝/关注数、在售宝贝数、评价数、芝麻信用/认证标签及鱼小铺好评率。用于辨别个人闲置与专业商家。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "user_id": {
+                                    "type": "string",
+                                    "description": "卖家数字 userId（留空则查询当前登录账号本人）"
+                                },
+                                "include_raw": {
+                                    "type": "boolean",
+                                    "default": false
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "list_xianyu_seller_items",
+                        "description": "列出指定卖家的在售商品列表（精简结构，单次上限 30 条），用于判断卖家是否批量铺货、是否二道贩子或查看其其他闲置。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "user_id": {
+                                    "type": "string",
+                                    "description": "卖家数字 userId（必填，可从 parse_xianyu_item 的 seller.seller_id 获取）"
+                                },
+                                "page": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "default": 1
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 30,
+                                    "default": 20
+                                },
+                                "include_raw": {
+                                    "type": "boolean",
+                                    "default": false
+                                }
+                            },
+                            "required": ["user_id"]
+                        }
+                    },
+                    {
+                        "name": "list_my_favorites",
+                        "description": "获取当前账号在闲鱼收藏/关注的宝贝列表（支持筛选全部 DEFAULT、降价宝贝 REDUCE、有效 VALID、失效 INVALID），方便横向比价与降价追踪。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "favor_type": {
+                                    "type": "string",
+                                    "enum": ["DEFAULT", "REDUCE", "VALID", "INVALID"],
+                                    "default": "DEFAULT",
+                                    "description": "收藏筛选类型：DEFAULT(全部)、REDUCE(降价宝贝)、VALID(有效)、INVALID(失效)"
+                                },
+                                "page": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "default": 1
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 30,
+                                    "default": 20
+                                },
+                                "include_raw": {
+                                    "type": "boolean",
+                                    "default": false
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "list_my_orders",
+                        "description": "获取当前账号在闲鱼买到的订单列表，支持按状态筛选（ALL/NOT_PAY/NOT_SHIP/SHIPPED/NOT_RATE/REFUND）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "order_status": {
+                                    "type": "string",
+                                    "enum": ["ALL", "NOT_PAY", "NOT_SHIP", "SHIPPED", "NOT_RATE", "REFUND"],
+                                    "default": "ALL",
+                                    "description": "订单状态筛选"
+                                },
+                                "page": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "default": 1
+                                },
+                                "include_raw": {
+                                    "type": "boolean",
+                                    "default": false
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "list_xianyu_chats",
+                        "description": "【只读】获取闲鱼私聊最近会话列表（包含 cid、对方昵称与 userId、关联商品 ID/标题、最新消息摘要、未读数与时间）。仅按需短连接读取，不发送任何消息。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 30,
+                                    "default": 20,
+                                    "description": "返回会话数（默认 20，上限 30）"
+                                },
+                                "cursor": {
+                                    "type": "integer",
+                                    "description": "可选分页游标（上一次返回的 next_cursor）"
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "get_xianyu_chat_messages",
+                        "description": "【只读】按会话 ID (cid) 拉取与卖家的历史私聊消息（按时间正序返回，包含发送方、文本内容、图片 URL 及卡片摘要），用于复盘沟通细节、核对成色承诺或起草议价回复。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "cid": {
+                                    "type": "string",
+                                    "description": "会话 ID（从 list_xianyu_chats 返回的 cid 获取）"
+                                },
+                                "limit": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 50,
+                                    "default": 20,
+                                    "description": "拉取最近消息条数（默认 20，上限 50）"
+                                },
+                                "cursor": {
+                                    "type": "integer",
+                                    "description": "可选翻页游标（上一次返回的 next_cursor）"
+                                }
+                            },
+                            "required": ["cid"]
+                        }
                     }
                 ]
             }))
@@ -1128,6 +1532,102 @@ async fn mcp_handler(
                         "isError": false
                     }))
                 }
+                "get_xianyu_seller_profile" => {
+                    let user_id = args.get("user_id").and_then(|v| v.as_str());
+                    let include_raw = args.get("include_raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match seller_profile_core(&state.mtop, user_id, include_raw).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
+                "list_xianyu_seller_items" => {
+                    let user_id = args.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let page = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(1);
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(SEARCH_LIMIT_DEFAULT);
+                    let include_raw = args.get("include_raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match seller_items_core(&state.mtop, user_id, page, limit, include_raw).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
+                "list_my_favorites" => {
+                    let favor_type = args.get("favor_type").and_then(|v| v.as_str()).unwrap_or("DEFAULT");
+                    let page = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(1);
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(SEARCH_LIMIT_DEFAULT);
+                    let include_raw = args.get("include_raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match favorites_core(&state.mtop, favor_type, page, limit, include_raw).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
+                "list_my_orders" => {
+                    let order_status = args.get("order_status").and_then(|v| v.as_str()).unwrap_or("ALL");
+                    let page = args.get("page").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(1);
+                    let include_raw = args.get("include_raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match orders_core(&state.mtop, order_status, page, include_raw).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
+                "list_xianyu_chats" => {
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(20);
+                    let cursor = args.get("cursor").and_then(|v| v.as_i64());
+                    match chats_list_core(&state.mtop, limit, cursor).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
+                "get_xianyu_chat_messages" => {
+                    let cid = args.get("cid").and_then(|v| v.as_str()).unwrap_or("");
+                    let limit = args.get("limit").and_then(|v| v.as_u64()).map(|n| n as u32).unwrap_or(20);
+                    let cursor = args.get("cursor").and_then(|v| v.as_i64());
+                    match chat_messages_core(&state.mtop, cid, limit, cursor).await {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap();
+                            Ok(json!({
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }],
+                                "structuredContent": val,
+                                "isError": false
+                            }))
+                        }
+                        Err((c, m)) => Ok(format_mcp_tool_error(&c, &m, &state.public_url)),
+                    }
+                }
                 _ => Err(json!({
                     "code": -32601,
                     "message": format!("Unknown tool: {}", tool_name)
@@ -1170,6 +1670,12 @@ pub async fn run_server(host: &str, port: u16, state: AppState) -> anyhow::Resul
         .route("/mcp", post(mcp_handler).options(cors_preflight))
         .route("/api/parse", post(api_parse).options(cors_preflight))
         .route("/api/search", post(api_search).options(cors_preflight))
+        .route("/api/seller/profile", post(api_seller_profile).options(cors_preflight))
+        .route("/api/seller/items", post(api_seller_items).options(cors_preflight))
+        .route("/api/favorites", post(api_favorites).options(cors_preflight))
+        .route("/api/orders", post(api_orders).options(cors_preflight))
+        .route("/api/chats", post(api_chats_list).options(cors_preflight))
+        .route("/api/chats/messages", post(api_chat_messages).options(cors_preflight))
         .route("/auth/status", get(auth_status))
         .route("/auth/cookie", post(auth_set_cookie))
         .route("/auth/qr", get(auth_qr_page))

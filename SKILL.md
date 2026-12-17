@@ -38,6 +38,24 @@ description: 闲鱼（Goofish）商品搜索与分享链接解析工具：支持
 - **详情解析工具**：`parse_xianyu_item`
   - `input`（必填，string）：分享文案、短链、URL 或纯数字 `itemId`。
   - `include_raw`（可选，boolean，默认 `false`）：仅排错时开启。
+- **卖家画像工具**：`get_xianyu_seller_profile`
+  - `user_id`（可选，string）：卖家数字 `user_id`；不传则查看当前登录账号自身主页。
+- **卖家在售列表工具**：`list_xianyu_seller_items`
+  - `user_id`（必填，string）：卖家数字 `user_id`。
+  - `page`（可选，integer，默认 `1`）、`limit`（可选，integer，默认 `20`，硬上限 `30`）。
+- **我的收藏 / 降价追踪工具**：`list_my_favorites`
+  - `favor_type`（可选，string，默认 `"DEFAULT"`）：`DEFAULT`（全部）| `REDUCE`（降价宝贝）| `VALID`（在售）| `INVALID`（已失效）。
+  - `page`（可选，integer，默认 `1`）、`limit`（可选，integer，默认 `20`，硬上限 `30`）。
+- **我的买到订单工具**：`list_my_orders`
+  - `status`（可选，string，默认 `"ALL"`）：`ALL` | `NOT_PAY` | `NOT_SHIP` | `SHIPPED` | `NOT_RATE` | `REFUND`。
+  - `page`（可选，integer，默认 `1`）。
+- **只读私聊会话列表工具**：`list_xianyu_chats`
+  - 按需建立短连接（`wss://wss-goofish.dingtalk.com/`），拉取最近私聊会话（含 `cid`、对方 ID/昵称、关联 `item_id`/链接、最后一条消息摘要与未读数）后立即断开，全局串行防并发。
+  - `limit`（可选，integer，默认 `15`，上限 `30`）、`cursor`（可选，integer，分页游标）。
+- **只读私聊历史消息工具**：`get_xianyu_chat_messages`
+  - `cid`（必填，string）：会话 ID（来自 `list_xianyu_chats`）。
+  - `limit`（可选，integer，默认 `20`，上限 `50`）、`cursor`（可选，integer，向上翻页游标）。
+  - 返回按时间正序排列的消息列表（自动解码文字、图片 URL、商品/订单卡片）。**严格只读，不提供自动回复/发送消息能力。**
 - **认证检查工具**：`goofish_auth_status`
 
 ### 方式 2：本地 CLI
@@ -47,6 +65,18 @@ goofish search "N100 ITX" --limit 20 --sort price_asc --min-price 200 --max-pric
 
 # 2. 解析候选商品详情
 goofish parse "<itemId 或 闲鱼分享文案/短链>"
+
+# 3. 卖家画像与在售宝贝
+goofish seller profile --user-id "<user_id>"
+goofish seller items "<user_id>" --page 1 --limit 20
+
+# 4. 收藏（含降价追踪）与买到的订单
+goofish favorites --favor-type REDUCE --limit 20
+goofish orders --status SHIPPED --page 1
+
+# 5. 只读查看与卖家的私聊（会话列表 & 历史消息）
+goofish chats list --limit 15
+goofish chats messages "<cid>" --limit 20
 ```
 常用可选参数：
 - `goofish search`：`--page`、`--limit`、`--sort`、`--min-price`、`--max-price`、`--personal-only`、`--free-shipping`、`--publish-days`、`--quick-filter`、`--raw`。

@@ -666,6 +666,385 @@ pub fn normalize_detail(
     }
 }
 
+
+/// Normalized seller/user profile from `mtop.idle.web.user.page.head`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizedSellerProfile {
+    pub user_id: Option<String>,
+    pub is_self: bool,
+    pub display_name: Option<String>,
+    pub ip_location: Option<String>,
+    pub introduction: Option<String>,
+    pub avatar_url: Option<String>,
+    pub followers: Option<String>,
+    pub following: Option<String>,
+    pub item_count: Option<String>,
+    pub rate_count: Option<String>,
+    pub ylz_tags: Vec<String>,
+    pub shop_level: Option<String>,
+    pub praise_ratio: Option<f64>,
+    pub review_num: Option<i64>,
+    pub shop_score: Option<f64>,
+    pub fetched_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// Lightweight item entry returned by `list_xianyu_seller_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SellerItemCandidate {
+    pub item_id: String,
+    pub title: String,
+    pub price: Option<String>,
+    pub item_status: Option<i64>,
+    pub want_count: Option<i64>,
+    pub main_image_url: Option<String>,
+    pub item_url: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizedSellerItemsResponse {
+    pub user_id: String,
+    pub page: u32,
+    pub limit: u32,
+    pub has_next_page: bool,
+    pub total_returned: usize,
+    pub fetched_at: String,
+    pub items: Vec<SellerItemCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// Lightweight favorite item returned by `list_my_favorites`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FavoriteItem {
+    pub item_id: String,
+    pub title: String,
+    pub price: Option<String>,
+    pub original_price: Option<String>,
+    pub reduce_price: Option<String>,
+    pub area: Option<String>,
+    pub seller_nick: Option<String>,
+    pub seller_id: Option<String>,
+    pub zhima_level: Option<i64>,
+    pub want_count: Option<i64>,
+    pub free_ship: Option<bool>,
+    pub bargain: Option<bool>,
+    pub item_status: Option<i64>,
+    pub favor_time: Option<String>,
+    pub main_image_url: Option<String>,
+    pub item_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizedFavoritesResponse {
+    pub favor_type: String,
+    pub page: u32,
+    pub limit: u32,
+    pub has_next_page: bool,
+    pub total_count: Option<i64>,
+    pub total_returned: usize,
+    pub fetched_at: String,
+    pub items: Vec<FavoriteItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+/// Lightweight bought order summary returned by `list_my_orders`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BoughtOrderSummary {
+    pub order_id: String,
+    pub item_id: Option<String>,
+    pub title: Option<String>,
+    pub price: Option<String>,
+    pub buy_amount: Option<String>,
+    pub status_text: Option<String>,
+    pub trade_status_enum: Option<String>,
+    pub create_time: Option<String>,
+    pub seller_nick: Option<String>,
+    pub seller_id: Option<String>,
+    pub main_image_url: Option<String>,
+    pub item_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NormalizedOrdersResponse {
+    pub order_status: String,
+    pub page: u32,
+    pub has_next_page: bool,
+    pub total_count: Option<i64>,
+    pub total_returned: usize,
+    pub fetched_at: String,
+    pub orders: Vec<BoughtOrderSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Value>,
+}
+
+fn f64_at(v: &Value, keys: &[&str]) -> Option<f64> {
+    let mut cur = v;
+    for k in keys {
+        cur = cur.get(*k)?;
+    }
+    match cur {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+pub fn normalize_seller_profile(
+    requested_user_id: Option<&str>,
+    raw_response: &Value,
+    include_raw: bool,
+) -> NormalizedSellerProfile {
+    let data = raw_response.get("data").unwrap_or(raw_response);
+    let base_info = data.get("baseInfo").unwrap_or(&Value::Null);
+    let module = data.get("module").unwrap_or(&Value::Null);
+    let base = module.get("base").unwrap_or(&Value::Null);
+    let social = module.get("social").unwrap_or(&Value::Null);
+    let tabs = module.get("tabs").unwrap_or(&Value::Null);
+    let shop = module.get("shop").unwrap_or(&Value::Null);
+
+    let mut ylz_tags = Vec::new();
+    if let Some(arr) = base.get("ylzTags").and_then(|v| v.as_array()) {
+        for tag in arr {
+            if let Some(t) = str_at(tag, &["text"]) {
+                if !ylz_tags.contains(&t) {
+                    ylz_tags.push(t);
+                }
+            }
+        }
+    }
+
+    NormalizedSellerProfile {
+        user_id: requested_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| str_at(base_info, &["kcUserId"]))
+            .or_else(|| str_at(base_info, &["encryptedUserId"])),
+        is_self: bool_at(base_info, &["self"]).unwrap_or(requested_user_id.is_none()),
+        display_name: str_at(base, &["displayName"]),
+        ip_location: str_at(base, &["ipLocation"]),
+        introduction: str_at(base, &["introduction"]),
+        avatar_url: str_at(base, &["avatar", "avatar"]).map(normalize_url),
+        followers: str_at(social, &["followers"]),
+        following: str_at(social, &["following"]),
+        item_count: str_at(tabs, &["item", "number"]),
+        rate_count: str_at(tabs, &["rate", "number"]),
+        ylz_tags,
+        shop_level: str_at(shop, &["level"]),
+        praise_ratio: f64_at(shop, &["praiseRatio"]),
+        review_num: i64_at(shop, &["reviewNum"]),
+        shop_score: f64_at(shop, &["score"]),
+        fetched_at: Utc::now().to_rfc3339(),
+        raw: if include_raw { Some(data.clone()) } else { None },
+    }
+}
+
+pub fn normalize_seller_items(
+    user_id: &str,
+    page: u32,
+    limit: u32,
+    raw_response: &Value,
+    include_raw: bool,
+) -> NormalizedSellerItemsResponse {
+    let data = raw_response.get("data").unwrap_or(raw_response);
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(arr) = data.get("cardList").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if items.len() >= limit as usize {
+                break;
+            }
+            let card = entry.get("cardData").unwrap_or(entry);
+            let Some(item_id) = str_at(card, &["id"])
+                .or_else(|| str_at(card, &["itemId"]))
+                .or_else(|| str_at(card, &["detailParams", "itemId"]))
+            else {
+                continue;
+            };
+            if !seen.insert(item_id.clone()) {
+                continue;
+            }
+            let title = str_at(card, &["title"])
+                .or_else(|| str_at(card, &["detailParams", "title"]))
+                .unwrap_or_default();
+            let price = str_at(card, &["priceInfo", "price"])
+                .or_else(|| str_at(card, &["price"]))
+                .or_else(|| str_at(card, &["detailParams", "soldPrice"]));
+            let main_image_url = str_at(card, &["picInfo", "picUrl"])
+                .or_else(|| str_at(card, &["picUrl"]))
+                .map(normalize_url);
+            let item_status = i64_at(card, &["itemStatus"]);
+            let want_count = i64_at(card, &["wantNum"])
+                .or_else(|| str_at(card, &["want"]).and_then(|w| parse_want_count(&w)));
+
+            let mut tags = Vec::new();
+            if let Some(tag_arr) = card.get("itemLabelExtList").and_then(|v| v.as_array()) {
+                for t in tag_arr {
+                    if let Some(txt) = str_at(t, &["text"]) {
+                        if !tags.contains(&txt) {
+                            tags.push(txt);
+                        }
+                    }
+                }
+            }
+            let item_url = format!("https://www.goofish.com/item?id={}", item_id);
+            items.push(SellerItemCandidate {
+                item_id,
+                title,
+                price,
+                item_status,
+                want_count,
+                main_image_url,
+                item_url,
+                tags,
+            });
+        }
+    }
+
+    let has_next_page = bool_at(data, &["nextPage"]).unwrap_or(false);
+    let total_returned = items.len();
+    NormalizedSellerItemsResponse {
+        user_id: user_id.trim().to_string(),
+        page: page.max(1),
+        limit,
+        has_next_page,
+        total_returned,
+        fetched_at: Utc::now().to_rfc3339(),
+        items,
+        raw: if include_raw { Some(data.clone()) } else { None },
+    }
+}
+
+pub fn normalize_favorites(
+    favor_type: &str,
+    page: u32,
+    limit: u32,
+    raw_response: &Value,
+    include_raw: bool,
+) -> NormalizedFavoritesResponse {
+    let data = raw_response.get("data").unwrap_or(raw_response);
+    let mut items = Vec::new();
+
+    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+        for it in arr {
+            if items.len() >= limit as usize {
+                break;
+            }
+            let Some(item_id) = str_at(it, &["id"]).or_else(|| str_at(it, &["longItemId"])) else {
+                continue;
+            };
+            let title = str_at(it, &["title"]).unwrap_or_default();
+            let area = match (str_at(it, &["province"]), str_at(it, &["city"])) {
+                (Some(p), Some(c)) if p != c => Some(format!("{} {}", p, c)),
+                (Some(p), _) => Some(p),
+                (None, Some(c)) => Some(c),
+                _ => str_at(it, &["area"]),
+            };
+            let item_url = format!("https://www.goofish.com/item?id={}", item_id);
+            items.push(FavoriteItem {
+                item_id,
+                title,
+                price: str_at(it, &["price"]),
+                original_price: str_at(it, &["originalPrice"]),
+                reduce_price: str_at(it, &["reducePrice"]),
+                area,
+                seller_nick: str_at(it, &["userNick"]),
+                seller_id: str_at(it, &["userId"]),
+                zhima_level: i64_at(it, &["zhimaLevel"]),
+                want_count: i64_at(it, &["wantUv"]),
+                free_ship: bool_at(it, &["freeShip"]),
+                bargain: bool_at(it, &["bargain"]),
+                item_status: i64_at(it, &["itemStatus"]),
+                favor_time: str_at(it, &["favorTime"]),
+                main_image_url: str_at(it, &["picUrl"]).map(normalize_url),
+                item_url,
+            });
+        }
+    }
+
+    let has_next_page = bool_at(data, &["nextPage"]).unwrap_or(false);
+    let total_count = i64_at(data, &["totalCount"]);
+    let total_returned = items.len();
+    NormalizedFavoritesResponse {
+        favor_type: favor_type.to_ascii_uppercase(),
+        page: page.max(1),
+        limit,
+        has_next_page,
+        total_count,
+        total_returned,
+        fetched_at: Utc::now().to_rfc3339(),
+        items,
+        raw: if include_raw { Some(data.clone()) } else { None },
+    }
+}
+
+pub fn normalize_orders(
+    order_status: &str,
+    page: u32,
+    raw_response: &Value,
+    include_raw: bool,
+) -> NormalizedOrdersResponse {
+    let data = raw_response.get("data").unwrap_or(raw_response);
+    let mut orders = Vec::new();
+
+    if let Some(arr) = data.get("items").and_then(|v| v.as_array()) {
+        for o in arr {
+            let common = o.get("commonData").unwrap_or(&Value::Null);
+            let head = o.get("head").and_then(|h| h.get("data")).unwrap_or(&Value::Null);
+            let content = o.get("content").and_then(|c| c.get("data")).unwrap_or(&Value::Null);
+            let detail = content.get("detailInfo").unwrap_or(&Value::Null);
+            let price_info = content.get("priceInfo").unwrap_or(&Value::Null);
+            let user_info = head.get("userInfo").unwrap_or(&Value::Null);
+
+            let Some(order_id) = str_at(common, &["orderIdStr"]).or_else(|| str_at(common, &["orderId"])) else {
+                continue;
+            };
+            let item_id = str_at(common, &["itemId"]);
+            let item_url = item_id
+                .as_ref()
+                .map(|id| format!("https://www.goofish.com/item?id={}", id));
+
+            orders.push(BoughtOrderSummary {
+                order_id,
+                item_id,
+                title: str_at(detail, &["auctionTitle"]),
+                price: str_at(price_info, &["price"])
+                    .or_else(|| str_at(price_info, &["auctionPriceDesc"])),
+                buy_amount: str_at(price_info, &["buyAmount"]),
+                status_text: str_at(head, &["statusViewMsg"]),
+                trade_status_enum: str_at(common, &["tradeStatusEnum"]),
+                create_time: str_at(head, &["createTime"]),
+                seller_nick: str_at(user_info, &["userNick"]),
+                seller_id: str_at(user_info, &["userId"])
+                    .or_else(|| str_at(common, &["peerUserId"])),
+                main_image_url: str_at(detail, &["auctionPic"]).map(normalize_url),
+                item_url,
+            });
+        }
+    }
+
+    let has_next_page = bool_at(data, &["nextPage"])
+        .or_else(|| str_at(data, &["nextPage"]).map(|s| s.eq_ignore_ascii_case("true")))
+        .unwrap_or(false);
+    let total_count = i64_at(data, &["totalCount"]);
+    let total_returned = orders.len();
+    NormalizedOrdersResponse {
+        order_status: order_status.to_ascii_uppercase(),
+        page: page.max(1),
+        has_next_page,
+        total_count,
+        total_returned,
+        fetched_at: Utc::now().to_rfc3339(),
+        orders,
+        raw: if include_raw { Some(data.clone()) } else { None },
+    }
+}
+
 pub fn json_schema_value() -> Value {
     let schema = schemars::schema_for!(NormalizedItem);
     serde_json::to_value(schema).expect("failed to serialize JSON schema")

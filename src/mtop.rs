@@ -20,6 +20,16 @@ const LOGIN_USER_URL: &str =
     "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.loginuser.get/1.0/";
 const USER_PAGE_NAV_URL: &str =
     "https://h5api.m.goofish.com/h5/mtop.idle.web.user.page.nav/1.0/";
+const USER_PAGE_HEAD_URL: &str =
+    "https://h5api.m.goofish.com/h5/mtop.idle.web.user.page.head/1.0/";
+const USER_ITEMS_URL: &str =
+    "https://h5api.m.goofish.com/h5/mtop.idle.web.xyh.item.list/1.0/";
+const FAVOR_ITEM_LIST_URL: &str =
+    "https://h5api.m.goofish.com/h5/mtop.taobao.idle.web.favor.item.list/1.0/";
+const BOUGHT_LIST_URL: &str =
+    "https://h5api.m.goofish.com/h5/mtop.idle.web.trade.bought.list/1.0/";
+const IM_LOGIN_TOKEN_URL: &str =
+    "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/";
 const HAS_LOGIN_URL: &str = "https://passport.goofish.com/newlogin/hasLogin.do";
 
 /// Default minimum / maximum random jitter between consecutive MTOP requests (ms).
@@ -588,6 +598,134 @@ impl MtopClient {
             "mtop.idle.web.user.page.nav",
             "a21ybx.personal.0.0",
             "{}",
+        )
+        .await
+    }
+
+    pub async fn get_user_head(&self, user_id: Option<&str>) -> Result<Value, MtopError> {
+        let data = match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(uid) => json!({ "self": false, "userId": uid }),
+            None => json!({ "self": true }),
+        };
+        let res = self
+            .post_mtop(
+                USER_PAGE_HEAD_URL,
+                "mtop.idle.web.user.page.head",
+                "a21ybx.personal.0.0",
+                &data.to_string(),
+            )
+            .await?;
+        self.cookies.mark_active().await;
+        Ok(res)
+    }
+
+    pub async fn get_user_items(
+        &self,
+        user_id: &str,
+        page: u32,
+        limit: u32,
+    ) -> Result<Value, MtopError> {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return Err(MtopError::Upstream("user_id 不能为空".to_string()));
+        }
+        let data = json!({
+            "pageNumber": page.max(1),
+            "userId": uid,
+            "pageSize": limit.clamp(1, SEARCH_LIMIT_MAX),
+        });
+        let res = self
+            .post_mtop(
+                USER_ITEMS_URL,
+                "mtop.idle.web.xyh.item.list",
+                "a21ybx.personal.0.0",
+                &data.to_string(),
+            )
+            .await?;
+        self.cookies.mark_active().await;
+        Ok(res)
+    }
+
+    pub async fn get_favor_item_list(
+        &self,
+        page: u32,
+        limit: u32,
+        favor_type: &str,
+    ) -> Result<Value, MtopError> {
+        let ftype = match favor_type.trim().to_ascii_uppercase().as_str() {
+            "" | "DEFAULT" | "ALL" => "DEFAULT",
+            "REDUCE" => "REDUCE",
+            "VALID" => "VALID",
+            "INVALID" => "INVALID",
+            other => {
+                return Err(MtopError::Upstream(format!(
+                    "不支持的收藏类型 '{}'，可选: DEFAULT, REDUCE, VALID, INVALID",
+                    other
+                )))
+            }
+        };
+        let data = json!({
+            "pageNumber": page.max(1),
+            "rowsPerPage": limit.clamp(1, SEARCH_LIMIT_MAX),
+            "type": ftype,
+        });
+        let res = self
+            .post_mtop(
+                FAVOR_ITEM_LIST_URL,
+                "mtop.taobao.idle.web.favor.item.list",
+                "a21ybx.personal.0.0",
+                &data.to_string(),
+            )
+            .await?;
+        self.cookies.mark_active().await;
+        Ok(res)
+    }
+
+    pub async fn get_bought_list(
+        &self,
+        page: u32,
+        order_status: &str,
+    ) -> Result<Value, MtopError> {
+        let status = match order_status.trim().to_ascii_uppercase().as_str() {
+            "" | "ALL" => "ALL",
+            "NOT_PAY" => "NOT_PAY",
+            "NOT_SHIP" => "NOT_SHIP",
+            "SHIPPED" => "SHIPPED",
+            "NOT_RATE" => "NOT_RATE",
+            "REFUND" => "REFUND",
+            other => {
+                return Err(MtopError::Upstream(format!(
+                    "不支持的订单状态 '{}'，可选: ALL, NOT_PAY, NOT_SHIP, SHIPPED, NOT_RATE, REFUND",
+                    other
+                )))
+            }
+        };
+        let data = json!({
+            "pageNumber": page.max(1),
+            "orderStatus": status,
+        });
+        let res = self
+            .post_mtop(
+                BOUGHT_LIST_URL,
+                "mtop.idle.web.trade.bought.list",
+                "a21ybx.personal.0.0",
+                &data.to_string(),
+            )
+            .await?;
+        self.cookies.mark_active().await;
+        Ok(res)
+    }
+
+    pub async fn get_im_login_token(&self, device_id: &str) -> Result<Value, MtopError> {
+        let data = json!({
+            "appKey": crate::im::IM_APP_KEY,
+            "deviceId": device_id,
+        });
+        self.post_mtop(
+            IM_LOGIN_TOKEN_URL,
+            "mtop.taobao.idlemessage.pc.login.token",
+            "a21ybx.im.0.0",
+            &data.to_string(),
         )
         .await
     }
