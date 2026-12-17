@@ -9,7 +9,7 @@ use crate::schema::{
     NormalizedSearchResponse, NormalizedSellerItemsResponse, NormalizedSellerProfile,
 };
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Json, Redirect, Response};
@@ -115,7 +115,8 @@ pub fn issue_qr_magic_url(state: &AppState) -> String {
         guard.retain(|_, exp| *exp > now);
         guard.insert(ticket.clone(), now + QR_TICKET_TTL_SECS);
     }
-    format!("{}/auth/qr?ticket={}", origin, ticket)
+    // Pure path format (no '?' or '=') so desktop link wrappers/copy-paste cannot break it via %3F/%3D encoding
+    format!("{}/auth/qr/t/{}", origin, ticket)
 }
 
 fn consume_qr_ticket(state: &AppState, ticket: &str) -> bool {
@@ -1158,6 +1159,37 @@ async fn auth_qr_poll(
     }
 }
 
+async fn auth_qr_ticket_redirect(
+    State(state): State<AppState>,
+    Path(ticket): Path<String>,
+) -> Response {
+    if consume_qr_ticket(&state, &ticket) {
+        let mut resp = Redirect::to("/auth/qr").into_response();
+        resp.headers_mut()
+            .append(header::SET_COOKIE, mint_admin_session_cookie(&state));
+        return resp;
+    }
+    Redirect::to("/auth/qr").into_response()
+}
+
+/// Graceful fallback if a browser/client percent-encodes `/auth/qr?ticket=...` into `/auth/qr%3Fticket%3D...`
+async fn auth_qr_encoded_fallback(
+    State(state): State<AppState>,
+    Path(segment): Path<String>,
+) -> Response {
+    if let Some(rest) = segment.strip_prefix("qr?ticket=") {
+        let ticket = rest.split('&').next().unwrap_or(rest);
+        if consume_qr_ticket(&state, ticket) {
+            let mut resp = Redirect::to("/auth/qr").into_response();
+            resp.headers_mut()
+                .append(header::SET_COOKIE, mint_admin_session_cookie(&state));
+            return resp;
+        }
+        return Redirect::to("/auth/qr").into_response();
+    }
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
 async fn auth_qr_page(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2162,8 +2194,10 @@ pub async fn run_server(host: &str, port: u16, state: AppState) -> anyhow::Resul
         .route("/auth/session", post(auth_admin_session))
         .route("/auth/cookie", post(auth_set_cookie))
         .route("/auth/qr", get(auth_qr_page))
+        .route("/auth/qr/t/:ticket", get(auth_qr_ticket_redirect))
         .route("/auth/qr/start", post(auth_qr_start))
         .route("/auth/qr/poll", post(auth_qr_poll))
+        .route("/auth/:encoded_qr", get(auth_qr_encoded_fallback))
         .route("/*path", options(cors_preflight))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state);
