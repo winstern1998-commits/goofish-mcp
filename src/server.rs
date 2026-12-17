@@ -1567,7 +1567,7 @@ fn format_mcp_tool_error(code: &str, msg: &str, state: &AppState) -> Value {
     };
     let hint = match code {
         "AUTH_REQUIRED" | "CAPTCHA_REQUIRED" => format!(
-            "\n请不要循环重试，点击下方 10 分钟一次性免密链接直接扫码/更新 Cookie（无需手动找 Token）: {}",
+            "\n请不要循环重试，请向用户提供以下任一方式重新登录或更新 Cookie：\n1) 点击 10 分钟一次性免密链接直接扫码/粘贴 Cookie（无需手动找 MCP Token，首次打开会自动记住本浏览器 90 天）：{}\n2) 或在本机 WSL 终端直接执行：`goofish auth qr`",
             magic_url.as_deref().unwrap_or("")
         ),
         "RATE_LIMITED" => "\n已触发闲鱼限流熔断，请暂停请求并稍后再试。".to_string(),
@@ -1579,6 +1579,7 @@ fn format_mcp_tool_error(code: &str, msg: &str, state: &AppState) -> Value {
     });
     if let Some(url) = magic_url {
         sc["auth_qr_magic_url"] = json!(url);
+        sc["cli_login_command"] = json!("goofish auth qr");
     }
     json!({
         "content": [{
@@ -1614,7 +1615,8 @@ async fn mcp_handler(
             "serverInfo": {
                 "name": "goofish-mcp",
                 "version": env!("CARGO_PKG_VERSION")
-            }
+            },
+            "instructions": "闲鱼（Goofish）只读选品与私聊查看 MCP 服务。若任意工具返回 AUTH_REQUIRED、CAPTCHA_REQUIRED 或 goofish_auth_status 显示 logged_in=false：严禁循环重试，请直接向用户提供返回的 10 分钟一次性免密链接（auth_qr_magic_url，无需找 Token）或提示用户在本机 WSL 终端执行 `goofish auth qr` 完成扫码登录。"
         })),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -1713,7 +1715,7 @@ async fn mcp_handler(
                     },
                     {
                         "name": "goofish_auth_status",
-                        "description": "检查闲鱼登录态与 Cookie 保活状态，若需重新登录则返回扫码页面地址。",
+                        "description": "检查闲鱼登录态、4 层 Token 生命周期摘要与保活状态；若未登录（logged_in=false），会返回 10 分钟一次性免密扫码链接（auth_qr_magic_url，无需找 Token）及本机 WSL 扫码命令（goofish auth qr），请直接提供给用户完成登录。",
                         "inputSchema": {
                             "type": "object",
                             "properties": {}
@@ -2002,7 +2004,8 @@ async fn mcp_handler(
                         "current_session": lifecycle.current_session,
                         "recent_events": lifecycle.recent_events,
                         "auth_qr_url": format!("{}/auth/qr", state.public_url.trim_end_matches('/')),
-                        "auth_qr_magic_url": issue_qr_magic_url(&state)
+                        "auth_qr_magic_url": issue_qr_magic_url(&state),
+                        "cli_login_command": "goofish auth qr"
                     });
                     Ok(json!({
                         "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap() }],
